@@ -15,10 +15,14 @@ use crate::auth::{
     AuthSession, clear_session, complete_webview_login, load_session, refresh_session_profile,
     save_session,
 };
-use crate::data::{AnswerSort, ContentBlock, FeedTab, MediaImage, MediaVideo, ZhihuStory};
+use crate::data::{
+    AnswerSort, Comment, CommentSort, CommentTargetKind, ContentBlock, FeedTab, MediaImage,
+    MediaVideo, ZhihuStory,
+};
 use crate::feed::{
-    FeedPagination, TabPageState, fetch_full_answer_by_id, fetch_more_for_tab,
-    fetch_question_answers, fetch_user_feeds,
+    FeedPagination, FullAnswerContent, TabPageState, fetch_child_comments, fetch_full_answer_by_id,
+    fetch_more_for_tab, fetch_question_answers, fetch_story_comments, fetch_user_feeds,
+    hydrate_answers_batch,
 };
 use crate::icons::{
     ARROW_LEFT_ICON, ARROW_RIGHT_ICON, CHECK_ICON, CHEVRON_DOWN_ICON, DIMMED_ICON,
@@ -86,6 +90,35 @@ enum CachedImageState {
     Loading,
     Loaded(Arc<Image>),
     Failed(SharedString),
+}
+
+#[derive(Clone)]
+struct StoryCommentsState {
+    sort: CommentSort,
+    comments: Vec<Comment>,
+    total_count: Option<u32>,
+    paging: TabPageState,
+    loading: bool,
+    loading_more: bool,
+    loading_child_ids: HashSet<String>,
+    error: Option<SharedString>,
+    generation: u64,
+}
+
+impl Default for StoryCommentsState {
+    fn default() -> Self {
+        Self {
+            sort: CommentSort::Top,
+            comments: Vec::new(),
+            total_count: None,
+            paging: TabPageState::default(),
+            loading: false,
+            loading_more: false,
+            loading_child_ids: HashSet::new(),
+            error: None,
+            generation: 0,
+        }
+    }
 }
 
 #[derive(Clone)]
@@ -219,6 +252,7 @@ pub struct ZhihuDesktopView {
     image_cache_order: VecDeque<String>,
     full_answer_loading: HashSet<String>,
     full_answer_attempted: HashSet<String>,
+    comment_cache: HashMap<String, StoryCommentsState>,
 }
 
 impl ZhihuDesktopView {
@@ -298,6 +332,7 @@ impl ZhihuDesktopView {
             image_cache_order: VecDeque::new(),
             full_answer_loading: HashSet::new(),
             full_answer_attempted: HashSet::new(),
+            comment_cache: HashMap::new(),
         };
 
         view.rebuild_visible_indices();
@@ -1183,6 +1218,7 @@ impl ZhihuDesktopView {
                         }
                         view.status_message =
                             format!("Loaded {loaded_count} answers for this question").into();
+                        view.hydrate_question_answers_in_background(cx);
                     }
                     Err(err) => {
                         qv.error = Some(err.clone().into());
@@ -1319,6 +1355,7 @@ impl ZhihuDesktopView {
                             view.status_message =
                                 format!("Loaded {added} more answers ({} total)", qv.answers.len())
                                     .into();
+                            view.hydrate_question_answers_in_background(cx);
                         } else if qv.paging.is_end {
                             view.status_message = "Reached end of answers".into();
                         }
@@ -1483,6 +1520,118 @@ impl ZhihuDesktopView {
         cx.notify();
     }
 
+    fn apply_hydrated_answer(&mut self, answer_id: &str, full: FullAnswerContent) {
+        if let Some(qv) = self.question_view.as_mut() {
+            if qv.question_detail.is_none()
+                && let Some(detail) = full.question_detail.clone()
+            {
+                qv.question_detail = Some(detail.into());
+            }
+            if let Some(ans) = qv
+                .answers
+                .iter_mut()
+                .find(|a| a.answer_id.as_deref() == Some(answer_id))
+            {
+                ans.has_full_content = true;
+                if let Some(first_para) = full.paragraphs.first()
+                    && (ans.excerpt.is_empty()
+                        || ans.excerpt.as_ref() == "Click to read full answer"
+                        || ans.excerpt.contains("Open this item on Zhihu")
+                        || ans.excerpt.ends_with("...")
+                        || ans.excerpt.ends_with('…'))
+                {
+                    ans.excerpt = first_para.clone();
+                }
+                ans.blocks = full.blocks.clone();
+                ans.paragraphs = full.paragraphs.clone();
+                ans.stats_label = full.stats_label.clone();
+                if let Some(votes) = full.upvotes {
+                    ans.upvotes = votes;
+                    ans.refresh_upvote_labels();
+                }
+                if let Some(cc) = full.comment_count {
+                    ans.comment_count = cc;
+                }
+            }
+        }
+        if let Some(story) = self
+            .stories
+            .iter_mut()
+            .find(|s| s.answer_id.as_deref() == Some(answer_id))
+        {
+            story.has_full_content = true;
+            if let Some(first_para) = full.paragraphs.first()
+                && (story.excerpt.is_empty()
+                    || story.excerpt.as_ref() == "Click to read full answer"
+                    || story.excerpt.contains("Open this item on Zhihu")
+                    || story.excerpt.ends_with("...")
+                    || story.excerpt.ends_with('…'))
+            {
+                story.excerpt = first_para.clone();
+            }
+            story.blocks = full.blocks;
+            story.paragraphs = full.paragraphs;
+            story.stats_label = full.stats_label;
+            if let Some(votes) = full.upvotes {
+                story.upvotes = votes;
+                story.refresh_upvote_labels();
+            }
+            if let Some(cc) = full.comment_count {
+                story.comment_count = cc;
+            }
+        }
+    }
+
+    fn hydrate_question_answers_in_background(&mut self, cx: &mut Context<Self>) {
+        let targets: Vec<(String, Option<String>, String)> = {
+            let Some(qv) = self.question_view.as_ref() else {
+                return;
+            };
+            qv.answers
+                .iter()
+                .filter(|a| !a.has_full_content)
+                .filter_map(|a| {
+                    let aid = a.answer_id.as_ref()?;
+                    if self.full_answer_loading.contains(aid)
+                        || self.full_answer_attempted.contains(aid)
+                    {
+                        return None;
+                    }
+                    Some((aid.clone(), a.question_id.clone(), a.question.to_string()))
+                })
+                .collect()
+        };
+
+        if targets.is_empty() {
+            return;
+        }
+
+        let target_ids: Vec<String> = targets.iter().map(|(aid, _, _)| aid.clone()).collect();
+        for aid in &target_ids {
+            self.full_answer_loading.insert(aid.clone());
+            self.full_answer_attempted.insert(aid.clone());
+        }
+
+        let session = self.session.clone();
+        cx.spawn(async move |this, cx| {
+            let hydrated = cx
+                .background_executor()
+                .spawn(async move { hydrate_answers_batch(session.as_ref(), targets) })
+                .await;
+
+            let _ = this.update(cx, |view, cx| {
+                for aid in &target_ids {
+                    view.full_answer_loading.remove(aid);
+                }
+                for (aid, full) in hydrated {
+                    view.apply_hydrated_answer(&aid, full);
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
     fn queue_full_answer_fetch(
         &self,
         answer_id: String,
@@ -1532,60 +1681,688 @@ impl ZhihuDesktopView {
             let _ = this.update(cx, |view, cx| {
                 view.full_answer_loading.remove(&answer_id);
                 if let Ok(full) = result {
-                    if let Some(qv) = view.question_view.as_mut() {
-                        if qv.question_detail.is_none()
-                            && let Some(detail) = full.question_detail.clone()
-                        {
-                            qv.question_detail = Some(detail.into());
+                    view.apply_hydrated_answer(&answer_id, full);
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    fn comment_cache_key(kind: CommentTargetKind, target_id: &str) -> String {
+        format!("{}:{target_id}", kind.cache_prefix())
+    }
+
+    fn queue_comments_fetch(
+        &self,
+        kind: CommentTargetKind,
+        target_id: String,
+        referer_url: String,
+        cx: &mut Context<Self>,
+    ) {
+        let weak = cx.entity().downgrade();
+        cx.defer(move |cx| {
+            let _ = weak.update(cx, |view, cx| {
+                let key = Self::comment_cache_key(kind, &target_id);
+                if !view.comment_cache.contains_key(&key) {
+                    view.fetch_comments_initial(kind, target_id, referer_url, CommentSort::Top, cx);
+                }
+            });
+        });
+    }
+
+    fn fetch_comments_initial(
+        &mut self,
+        kind: CommentTargetKind,
+        target_id: String,
+        referer_url: String,
+        sort: CommentSort,
+        cx: &mut Context<Self>,
+    ) {
+        let key = Self::comment_cache_key(kind, &target_id);
+        let entry = self.comment_cache.entry(key.clone()).or_default();
+        entry.generation = entry.generation.wrapping_add(1);
+        let generation = entry.generation;
+        entry.sort = sort;
+        entry.loading = true;
+        entry.loading_more = false;
+        entry.error = None;
+        entry.comments.clear();
+        entry.paging = TabPageState::default();
+        cx.notify();
+
+        let session = self.session.clone();
+        cx.spawn(async move |this, cx| {
+            let result = cx
+                .background_executor()
+                .spawn(async move {
+                    fetch_story_comments(
+                        session.as_ref(),
+                        kind,
+                        &target_id,
+                        &referer_url,
+                        sort,
+                        None,
+                    )
+                })
+                .await;
+
+            let _ = this.update(cx, |view, cx| {
+                let Some(entry) = view.comment_cache.get_mut(&key) else {
+                    return;
+                };
+                if entry.generation != generation {
+                    return;
+                }
+                entry.loading = false;
+                match result {
+                    Ok(page) => {
+                        entry.comments = page.comments;
+                        if let Some(total) = page.total_count {
+                            entry.total_count = Some(total);
                         }
-                        if let Some(ans) = qv
-                            .answers
-                            .iter_mut()
-                            .find(|a| a.answer_id.as_deref() == Some(answer_id.as_str()))
-                        {
-                            ans.has_full_content = true;
-                            if let Some(first_para) = full.paragraphs.first()
-                                && (ans.excerpt.is_empty()
-                                    || ans.excerpt.as_ref() == "Click to read full answer"
-                                    || ans.excerpt.contains("Open this item on Zhihu"))
-                            {
-                                ans.excerpt = first_para.clone();
-                            }
-                            ans.blocks = full.blocks.clone();
-                            ans.paragraphs = full.paragraphs.clone();
-                            ans.stats_label = full.stats_label.clone();
-                            if let Some(votes) = full.upvotes {
-                                ans.upvotes = votes;
-                                ans.refresh_upvote_labels();
-                            }
-                        }
+                        entry.paging = page.paging;
                     }
-                    if let Some(story) = view
-                        .stories
-                        .iter_mut()
-                        .find(|s| s.answer_id.as_deref() == Some(answer_id.as_str()))
-                    {
-                        story.has_full_content = true;
-                        if let Some(first_para) = full.paragraphs.first()
-                            && (story.excerpt.is_empty()
-                                || story.excerpt.as_ref() == "Click to read full answer"
-                                || story.excerpt.contains("Open this item on Zhihu"))
-                        {
-                            story.excerpt = first_para.clone();
-                        }
-                        story.blocks = full.blocks;
-                        story.paragraphs = full.paragraphs;
-                        story.stats_label = full.stats_label;
-                        if let Some(votes) = full.upvotes {
-                            story.upvotes = votes;
-                            story.refresh_upvote_labels();
-                        }
+                    Err(err) => {
+                        entry.error = Some(err.into());
                     }
                 }
                 cx.notify();
             });
         })
         .detach();
+    }
+
+    fn load_more_comments(
+        &mut self,
+        kind: CommentTargetKind,
+        target_id: String,
+        referer_url: String,
+        cx: &mut Context<Self>,
+    ) {
+        let key = Self::comment_cache_key(kind, &target_id);
+        let Some(entry) = self.comment_cache.get_mut(&key) else {
+            return;
+        };
+        if entry.loading || entry.loading_more || entry.paging.is_end || entry.paging.next_url.is_none() {
+            return;
+        }
+        entry.loading_more = true;
+        entry.error = None;
+        let sort = entry.sort;
+        let page_state = entry.paging.clone();
+        let generation = entry.generation;
+        cx.notify();
+
+        let session = self.session.clone();
+        cx.spawn(async move |this, cx| {
+            let result = cx
+                .background_executor()
+                .spawn(async move {
+                    fetch_story_comments(
+                        session.as_ref(),
+                        kind,
+                        &target_id,
+                        &referer_url,
+                        sort,
+                        Some(&page_state),
+                    )
+                })
+                .await;
+
+            let _ = this.update(cx, |view, cx| {
+                let Some(entry) = view.comment_cache.get_mut(&key) else {
+                    return;
+                };
+                if entry.generation != generation {
+                    return;
+                }
+                entry.loading_more = false;
+                match result {
+                    Ok(page) => {
+                        if let Some(total) = page.total_count {
+                            entry.total_count = Some(total);
+                        }
+                        entry.paging = page.paging;
+                        for incoming in page.comments {
+                            if !entry.comments.iter().any(|c| c.id == incoming.id) {
+                                entry.comments.push(incoming);
+                            }
+                        }
+                    }
+                    Err(err) => {
+                        entry.error = Some(err.into());
+                    }
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    fn load_more_child_replies(
+        &mut self,
+        cache_key: String,
+        root_comment_id: String,
+        referer_url: String,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(entry) = self.comment_cache.get_mut(&cache_key) else {
+            return;
+        };
+        if !entry.loading_child_ids.insert(root_comment_id.clone()) {
+            return;
+        }
+        let generation = entry.generation;
+        cx.notify();
+
+        let session = self.session.clone();
+        let req_cid = root_comment_id.clone();
+        cx.spawn(async move |this, cx| {
+            let result = cx
+                .background_executor()
+                .spawn(async move {
+                    fetch_child_comments(session.as_ref(), &req_cid, &referer_url)
+                })
+                .await;
+
+            let _ = this.update(cx, |view, cx| {
+                let Some(entry) = view.comment_cache.get_mut(&cache_key) else {
+                    return;
+                };
+                if entry.generation != generation {
+                    return;
+                }
+                entry.loading_child_ids.remove(&root_comment_id);
+                if let Ok(replies) = result
+                    && let Some(root) = entry
+                        .comments
+                        .iter_mut()
+                        .find(|c| c.id == root_comment_id)
+                {
+                    for reply in replies {
+                        if !root.child_comments.iter().any(|r| r.id == reply.id) {
+                            root.child_comments.push(reply);
+                        }
+                    }
+                    root.child_comment_count =
+                        root.child_comment_count.max(root.child_comments.len() as u32);
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    fn render_comments_section(
+        &self,
+        comment_target: Option<(CommentTargetKind, String)>,
+        story_comment_count: u32,
+        referer_url: SharedString,
+        theme: Theme,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement {
+        let Some((kind, target_id)) = comment_target else {
+            return div().into_any_element();
+        };
+
+        let cache_key = Self::comment_cache_key(kind, &target_id);
+        let state = self.comment_cache.get(&cache_key).cloned();
+        if state.is_none() {
+            self.queue_comments_fetch(kind, target_id.clone(), referer_url.to_string(), cx);
+        }
+
+        let state = state.unwrap_or(StoryCommentsState {
+            loading: true,
+            ..StoryCommentsState::default()
+        });
+
+        let display_count = state
+            .total_count
+            .or_else(|| (story_comment_count > 0).then_some(story_comment_count))
+            .unwrap_or(state.comments.len() as u32);
+
+        let tid_refresh = target_id.clone();
+        let ref_refresh = referer_url.to_string();
+        let current_sort = state.sort;
+        let tid_more = target_id.clone();
+        let ref_more = referer_url.to_string();
+        let has_more = !state.paging.is_end && state.paging.next_url.is_some();
+
+        div()
+            .flex()
+            .flex_col()
+            .gap_3()
+            .pt_4()
+            .border_t_1()
+            .border_color(theme.border_muted)
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .gap_2()
+                    .child(
+                        div()
+                            .text_xs()
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_color(theme.text_secondary)
+                            .child(format!("Comments ({display_count})")),
+                    )
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap_2()
+                            .child(
+                                div()
+                                    .flex()
+                                    .items_center()
+                                    .gap_1()
+                                    .children(CommentSort::ALL.into_iter().map(|opt| {
+                                        let active = current_sort == opt;
+                                        let tid = target_id.clone();
+                                        let rurl = referer_url.to_string();
+                                        div()
+                                            .id(("comments-sort-btn", opt as usize))
+                                            .px_2()
+                                            .py(px(1.0))
+                                            .rounded_sm()
+                                            .border_1()
+                                            .border_color(if active {
+                                                theme.accent_border
+                                            } else {
+                                                theme.border
+                                            })
+                                            .bg(if active {
+                                                theme.accent_subtle
+                                            } else {
+                                                theme.bg
+                                            })
+                                            .text_xs()
+                                            .font_weight(if active {
+                                                FontWeight::SEMIBOLD
+                                            } else {
+                                                FontWeight::MEDIUM
+                                            })
+                                            .text_color(if active {
+                                                theme.accent_text
+                                            } else {
+                                                theme.text_muted
+                                            })
+                                            .cursor_pointer()
+                                            .hover(move |style| {
+                                                if active {
+                                                    style
+                                                } else {
+                                                    style.bg(theme.hover_bg)
+                                                }
+                                            })
+                                            .on_click(cx.listener(move |this, _, _, cx| {
+                                                this.fetch_comments_initial(
+                                                    kind,
+                                                    tid.clone(),
+                                                    rurl.clone(),
+                                                    opt,
+                                                    cx,
+                                                );
+                                            }))
+                                            .child(opt.label())
+                                    })),
+                            )
+                            .child(
+                                div()
+                                    .id("comments-refresh-btn")
+                                    .text_xs()
+                                    .text_color(theme.text_muted)
+                                    .cursor_pointer()
+                                    .hover(move |style| style.text_color(theme.text_primary))
+                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                        this.fetch_comments_initial(
+                                            kind,
+                                            tid_refresh.clone(),
+                                            ref_refresh.clone(),
+                                            current_sort,
+                                            cx,
+                                        );
+                                    }))
+                                    .child("Refresh"),
+                            ),
+                    ),
+            )
+            .when(state.loading && state.comments.is_empty(), |section| {
+                section.child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .gap_2()
+                        .py_3()
+                        .child(
+                            svg()
+                                .path(SPINNER_ICON)
+                                .size(px(14.0))
+                                .text_color(theme.accent_text)
+                                .with_animation(
+                                    "comments-loading-spinner",
+                                    Animation::new(Duration::from_millis(850)).repeat(),
+                                    |el, delta| {
+                                        el.with_transformation(Transformation::rotate(percentage(
+                                            delta,
+                                        )))
+                                    },
+                                ),
+                        )
+                        .child(
+                            div()
+                                .text_xs()
+                                .text_color(theme.text_muted)
+                                .child("Loading comments..."),
+                        ),
+                )
+            })
+            .when_some(state.error.clone(), |section, err| {
+                let tid_err = target_id.clone();
+                let ref_err = referer_url.to_string();
+                section.child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .justify_between()
+                        .gap_3()
+                        .px_3()
+                        .py_2()
+                        .rounded_sm()
+                        .bg(theme.subtle_bg)
+                        .border_1()
+                        .border_color(theme.border_muted)
+                        .child(
+                            div()
+                                .text_xs()
+                                .text_color(theme.text_muted)
+                                .truncate()
+                                .child(err),
+                        )
+                        .child(
+                            div()
+                                .id("comments-retry-btn")
+                                .flex_none()
+                                .px_2()
+                                .py(px(2.0))
+                                .rounded_sm()
+                                .border_1()
+                                .border_color(theme.button_border)
+                                .bg(theme.button_bg)
+                                .text_xs()
+                                .text_color(theme.text_primary)
+                                .cursor_pointer()
+                                .hover(move |style| style.bg(theme.button_hover_bg))
+                                .on_click(cx.listener(move |this, _, _, cx| {
+                                    this.fetch_comments_initial(
+                                        kind,
+                                        tid_err.clone(),
+                                        ref_err.clone(),
+                                        current_sort,
+                                        cx,
+                                    );
+                                }))
+                                .child("Retry"),
+                        ),
+                )
+            })
+            .when(
+                !state.loading && state.error.is_none() && state.comments.is_empty(),
+                |section| {
+                    section.child(
+                        div()
+                            .text_xs()
+                            .text_color(theme.text_muted)
+                            .child("No comments yet."),
+                    )
+                },
+            )
+            .children(state.comments.into_iter().enumerate().map(|(c_idx, comment)| {
+                let root_id = comment.id.clone();
+                let is_loading_children = state.loading_child_ids.contains(&root_id);
+                let remaining_replies = comment
+                    .child_comment_count
+                    .saturating_sub(comment.child_comments.len() as u32);
+                let key_for_replies = cache_key.clone();
+                let ref_for_replies = referer_url.to_string();
+
+                div()
+                    .flex()
+                    .flex_col()
+                    .gap_2()
+                    .p_3()
+                    .rounded_sm()
+                    .bg(theme.subtle_bg)
+                    .border_1()
+                    .border_color(theme.border_muted)
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .justify_between()
+                            .gap_2()
+                            .child(
+                                div()
+                                    .flex()
+                                    .items_center()
+                                    .gap_2()
+                                    .min_w_0()
+                                    .child(
+                                        div()
+                                            .flex()
+                                            .items_center()
+                                            .justify_center()
+                                            .flex_none()
+                                            .w(px(20.0))
+                                            .h(px(20.0))
+                                            .rounded_full()
+                                            .bg(theme.accent_subtle)
+                                            .text_color(theme.accent_text)
+                                            .text_xs()
+                                            .font_weight(FontWeight::SEMIBOLD)
+                                            .child(comment.author_initials),
+                                    )
+                                    .child(
+                                        div()
+                                            .text_xs()
+                                            .font_weight(FontWeight::SEMIBOLD)
+                                            .text_color(theme.text_primary)
+                                            .truncate()
+                                            .child(comment.author),
+                                    )
+                                    .when(comment.is_author, |row| {
+                                        row.child(
+                                            div()
+                                                .flex_none()
+                                                .px_1()
+                                                .rounded_sm()
+                                                .bg(theme.accent_subtle)
+                                                .text_color(theme.accent_text)
+                                                .text_xs()
+                                                .child("Author"),
+                                        )
+                                    })
+                                    .child(
+                                        div()
+                                            .flex_none()
+                                            .text_xs()
+                                            .text_color(theme.text_muted)
+                                            .child(comment.created_label),
+                                    ),
+                            )
+                            .when(comment.likes > 0, |row| {
+                                row.child(
+                                    div()
+                                        .flex_none()
+                                        .text_xs()
+                                        .text_color(theme.text_muted)
+                                        .child(format!("▲ {}", comment.like_label)),
+                                )
+                            }),
+                    )
+                    .child(
+                        div()
+                            .text_xs()
+                            .line_height(relative(1.65))
+                            .text_color(theme.text_primary)
+                            .child(comment.body),
+                    )
+                    .when(
+                        !comment.child_comments.is_empty() || remaining_replies > 0,
+                        |card| {
+                            card.child(
+                                div()
+                                    .flex()
+                                    .flex_col()
+                                    .gap_2()
+                                    .mt_1()
+                                    .pl_3()
+                                    .border_l_2()
+                                    .border_color(theme.border)
+                                    .children(comment.child_comments.into_iter().map(|reply| {
+                                        div()
+                                            .flex()
+                                            .flex_col()
+                                            .gap(px(2.0))
+                                            .child(
+                                                div()
+                                                    .flex()
+                                                    .items_center()
+                                                    .justify_between()
+                                                    .gap_2()
+                                                    .text_xs()
+                                                    .child(
+                                                        div()
+                                                            .flex()
+                                                            .items_center()
+                                                            .gap_1()
+                                                            .min_w_0()
+                                                            .child(
+                                                                div()
+                                                                    .font_weight(
+                                                                        FontWeight::SEMIBOLD,
+                                                                    )
+                                                                    .text_color(theme.text_primary)
+                                                                    .truncate()
+                                                                    .child(reply.author),
+                                                            )
+                                                            .when_some(
+                                                                reply.reply_to,
+                                                                |hdr, target_name| {
+                                                                    hdr.child(
+                                                                        div()
+                                                                            .text_color(
+                                                                                theme.text_muted,
+                                                                            )
+                                                                            .child("▸"),
+                                                                    )
+                                                                    .child(
+                                                                        div()
+                                                                            .text_color(
+                                                                                theme
+                                                                                    .text_secondary,
+                                                                            )
+                                                                            .truncate()
+                                                                            .child(target_name),
+                                                                    )
+                                                                },
+                                                            )
+                                                            .child(
+                                                                div()
+                                                                    .flex_none()
+                                                                    .pl_1()
+                                                                    .text_color(theme.text_muted)
+                                                                    .child(reply.created_label),
+                                                            ),
+                                                    )
+                                                    .when(reply.likes > 0, |hdr| {
+                                                        hdr.child(
+                                                            div()
+                                                                .flex_none()
+                                                                .text_color(theme.text_muted)
+                                                                .child(format!(
+                                                                    "▲ {}",
+                                                                    reply.like_label
+                                                                )),
+                                                        )
+                                                    }),
+                                            )
+                                            .child(
+                                                div()
+                                                    .text_xs()
+                                                    .line_height(relative(1.6))
+                                                    .text_color(theme.text_secondary)
+                                                    .child(reply.body),
+                                            )
+                                    }))
+                                    .when(remaining_replies > 0, |replies_box| {
+                                        replies_box.child(
+                                            div()
+                                                .id(("comment-load-replies-btn", c_idx))
+                                                .text_xs()
+                                                .font_weight(FontWeight::MEDIUM)
+                                                .text_color(theme.accent_text)
+                                                .cursor_pointer()
+                                                .hover(|style| style.underline())
+                                                .on_click(cx.listener(move |this, _, _, cx| {
+                                                    this.load_more_child_replies(
+                                                        key_for_replies.clone(),
+                                                        root_id.clone(),
+                                                        ref_for_replies.clone(),
+                                                        cx,
+                                                    );
+                                                }))
+                                                .child(if is_loading_children {
+                                                    "Loading replies...".to_string()
+                                                } else {
+                                                    format!("View {remaining_replies} more replies")
+                                                }),
+                                        )
+                                    }),
+                            )
+                        },
+                    )
+            }))
+            .when(has_more, |section| {
+                section.child(
+                    div()
+                        .flex()
+                        .justify_center()
+                        .pt_1()
+                        .child(
+                            div()
+                                .id("comments-load-more-btn")
+                                .px_4()
+                                .py_1()
+                                .rounded_sm()
+                                .border_1()
+                                .border_color(theme.button_border)
+                                .bg(theme.button_bg)
+                                .text_xs()
+                                .font_weight(FontWeight::MEDIUM)
+                                .text_color(theme.text_primary)
+                                .cursor_pointer()
+                                .hover(move |style| style.bg(theme.button_hover_bg))
+                                .on_click(cx.listener(move |this, _, _, cx| {
+                                    this.load_more_comments(
+                                        kind,
+                                        tid_more.clone(),
+                                        ref_more.clone(),
+                                        cx,
+                                    );
+                                }))
+                                .child(if state.loading_more {
+                                    "Loading more comments..."
+                                } else {
+                                    "Load more comments"
+                                }),
+                        ),
+                )
+            })
+            .into_any_element()
     }
 
     fn queue_image_fetch(&self, url: String, cx: &mut Context<Self>) {
@@ -4048,6 +4825,7 @@ impl ZhihuDesktopView {
         let upvoted = story.upvoted;
         let saved = story.saved;
         let url = story.url.clone();
+        let url_for_comments = url.clone();
         let author = story.author.clone();
         let author_initials = story.author_initials.clone();
         let author_bio = story.author_bio.clone();
@@ -4063,7 +4841,8 @@ impl ZhihuDesktopView {
                 .collect()
         };
         let callout = story.callout.clone();
-        let comments = story.comments.clone();
+        let comment_target = story.comment_target();
+        let story_comment_count = story.comment_count;
         let other_answers_label = if is_hot_question_only {
             if answer_count > 0 {
                 format!("View {answer_count} Answers")
@@ -4796,66 +5575,13 @@ impl ZhihuDesktopView {
                                         ),
                                 )
                             })
-                            .child(
-                                div()
-                                    .flex()
-                                    .flex_col()
-                                    .gap_3()
-                                    .pt_4()
-                                    .border_t_1()
-                                    .border_color(theme.border_muted)
-                                    .child(
-                                        div()
-                                            .text_xs()
-                                            .font_weight(FontWeight::SEMIBOLD)
-                                            .text_color(theme.text_secondary)
-                                            .child(format!("Comments ({})", comments.len())),
-                                    )
-                                    .when(comments.is_empty(), |section| {
-                                        section.child(
-                                            div()
-                                                .text_xs()
-                                                .text_color(theme.text_muted)
-                                                .child("No comments loaded."),
-                                        )
-                                    })
-                                    .children(comments.into_iter().map(|comment| {
-                                        div()
-                                            .flex()
-                                            .flex_col()
-                                            .gap_1()
-                                            .p_3()
-                                            .rounded_sm()
-                                            .bg(theme.subtle_bg)
-                                            .border_1()
-                                            .border_color(theme.border_muted)
-                                            .child(
-                                                div()
-                                                    .flex()
-                                                    .items_center()
-                                                    .justify_between()
-                                                    .text_xs()
-                                                    .child(
-                                                        div()
-                                                            .font_weight(FontWeight::SEMIBOLD)
-                                                            .text_color(theme.text_primary)
-                                                            .child(comment.author),
-                                                    )
-                                                    .child(
-                                                        div()
-                                                            .text_color(theme.text_muted)
-                                                            .child(comment.meta_label),
-                                                    ),
-                                            )
-                                            .child(
-                                                div()
-                                                    .text_xs()
-                                                    .line_height(relative(1.6))
-                                                    .text_color(theme.text_secondary)
-                                                    .child(comment.body),
-                                            )
-                                    })),
-                            ),
+                            .child(self.render_comments_section(
+                                comment_target,
+                                story_comment_count,
+                                url_for_comments,
+                                theme,
+                                cx,
+                            )),
                             ),
                     ),
             )

@@ -9,7 +9,10 @@ use reqwest::header::{ACCEPT, ACCEPT_LANGUAGE, HeaderMap, HeaderValue, ORIGIN, R
 use serde_json::Value;
 
 use crate::auth::AuthSession;
-use crate::data::{AnswerSort, ContentBlock, FeedTab, MediaImage, MediaVideo, ZhihuStory};
+use crate::data::{
+    AnswerSort, Comment, CommentSort, CommentTargetKind, ContentBlock, FeedTab, MediaImage,
+    MediaVideo, ZhihuStory,
+};
 
 const ZHIHU_BASE_URL: &str = "https://www.zhihu.com";
 const RECOMMEND_API_URL: &str =
@@ -265,7 +268,246 @@ pub struct FullAnswerContent {
     pub paragraphs: Vec<SharedString>,
     pub stats_label: SharedString,
     pub upvotes: Option<u32>,
+    pub comment_count: Option<u32>,
     pub question_detail: Option<String>,
+}
+
+#[derive(Debug, Clone)]
+pub struct CommentsPageResult {
+    pub comments: Vec<Comment>,
+    pub total_count: Option<u32>,
+    pub paging: TabPageState,
+}
+
+pub fn fetch_story_comments(
+    session: Option<&AuthSession>,
+    kind: CommentTargetKind,
+    target_id: &str,
+    referer_url: &str,
+    sort: CommentSort,
+    page_state: Option<&TabPageState>,
+) -> Result<CommentsPageResult, String> {
+    if let Some(state) = page_state
+        && state.is_end
+    {
+        return Ok(CommentsPageResult {
+            comments: Vec::new(),
+            total_count: None,
+            paging: state.clone(),
+        });
+    }
+
+    let client = build_feed_client(session)?;
+    let referer = if referer_url.trim().is_empty() {
+        ZHIHU_BASE_URL
+    } else {
+        referer_url
+    };
+    let next_page_num = page_state
+        .map(|p| p.page_number.saturating_add(1).max(2))
+        .unwrap_or(1);
+
+    if let Some(next_url) = page_state.and_then(|p| p.next_url.as_deref()) {
+        let json = fetch_json_api_with_referer(&client, next_url, referer)?;
+        return Ok(parse_comments_payload(&json, next_page_num));
+    }
+
+    let segment = kind.api_segment();
+    let v5_url = format!(
+        "{ZHIHU_BASE_URL}/api/v4/comment_v5/{segment}/{target_id}/root_comment?order_by={}&limit=20&offset=",
+        sort.v5_order()
+    );
+    let mut errors = Vec::new();
+
+    match fetch_json_api_with_referer(&client, &v5_url, referer) {
+        Ok(json) => return Ok(parse_comments_payload(&json, 1)),
+        Err(err) => errors.push(format!("v5: {err}")),
+    }
+
+    let v4_url = format!(
+        "{ZHIHU_BASE_URL}/api/v4/{segment}/{target_id}/root_comments?order={}&limit=20&offset=0&status=open",
+        sort.v4_order()
+    );
+    match fetch_json_api_with_referer(&client, &v4_url, referer) {
+        Ok(json) => Ok(parse_comments_payload(&json, 1)),
+        Err(err) => {
+            errors.push(format!("v4: {err}"));
+            Err(format!("Failed to load comments ({})", errors.join(" · ")))
+        }
+    }
+}
+
+pub fn fetch_child_comments(
+    session: Option<&AuthSession>,
+    root_comment_id: &str,
+    referer_url: &str,
+) -> Result<Vec<Comment>, String> {
+    let client = build_feed_client(session)?;
+    let referer = if referer_url.trim().is_empty() {
+        ZHIHU_BASE_URL
+    } else {
+        referer_url
+    };
+
+    let v5_url = format!(
+        "{ZHIHU_BASE_URL}/api/v4/comment_v5/comment/{root_comment_id}/child_comment?limit=20&offset="
+    );
+    if let Ok(json) = fetch_json_api_with_referer(&client, &v5_url, referer) {
+        let parsed = parse_comments_payload(&json, 1);
+        return Ok(parsed.comments);
+    }
+
+    let v4_url = format!(
+        "{ZHIHU_BASE_URL}/api/v4/comments/{root_comment_id}/child_comments?limit=20&offset=0"
+    );
+    let json = fetch_json_api_with_referer(&client, &v4_url, referer)?;
+    Ok(parse_comments_payload(&json, 1).comments)
+}
+
+pub fn parse_comments_payload(payload: &Value, page_number: u32) -> CommentsPageResult {
+    let total_count = payload
+        .pointer("/counts/total_counts")
+        .or_else(|| payload.pointer("/paging/totals"))
+        .or_else(|| payload.get("common_counts"))
+        .and_then(Value::as_u64)
+        .map(|n| n as u32);
+
+    let comments: Vec<Comment> = payload
+        .get("data")
+        .and_then(Value::as_array)
+        .map(|arr| arr.iter().filter_map(parse_comment_value).collect())
+        .unwrap_or_default();
+
+    let paging = parse_paging(payload, page_number, comments.is_empty());
+
+    CommentsPageResult {
+        comments,
+        total_count,
+        paging,
+    }
+}
+
+fn parse_comment_value(val: &Value) -> Option<Comment> {
+    let raw_content = val.get("content").and_then(Value::as_str).unwrap_or("");
+    let body = html_to_paragraphs(raw_content).join("\n");
+    if body.trim().is_empty() {
+        return None;
+    }
+
+    let id = value_id_string(val.get("id")).unwrap_or_else(|| {
+        format!(
+            "{}:{}",
+            val.get("created_time").and_then(Value::as_u64).unwrap_or(0),
+            body.len()
+        )
+    });
+
+    let author_name = val
+        .pointer("/author/member/name")
+        .or_else(|| val.pointer("/author/name"))
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or("知乎用户")
+        .to_string();
+
+    let is_author = val
+        .get("is_author")
+        .and_then(Value::as_bool)
+        .unwrap_or(false)
+        || val
+            .pointer("/author/role")
+            .and_then(Value::as_str)
+            .map(|r| r.eq_ignore_ascii_case("author"))
+            .unwrap_or(false);
+
+    let reply_to = val
+        .pointer("/reply_to_author/member/name")
+        .or_else(|| val.pointer("/reply_to_author/name"))
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(|s| SharedString::from(s.to_string()));
+
+    let likes = val
+        .get("like_count")
+        .or_else(|| val.get("vote_count"))
+        .and_then(Value::as_u64)
+        .unwrap_or(0) as u32;
+
+    let created_label = val
+        .get("created_time")
+        .and_then(Value::as_u64)
+        .map(format_relative_time)
+        .unwrap_or_else(|| "近期".to_string());
+
+    let child_comments: Vec<Comment> = val
+        .get("child_comments")
+        .and_then(Value::as_array)
+        .map(|arr| arr.iter().filter_map(parse_comment_value).collect())
+        .unwrap_or_default();
+
+    let child_comment_count = val
+        .get("child_comment_count")
+        .and_then(Value::as_u64)
+        .map(|n| n as u32)
+        .unwrap_or(child_comments.len() as u32);
+
+    Some(Comment {
+        id,
+        author_initials: ZhihuStory::initials_for(&author_name),
+        author: author_name.into(),
+        is_author,
+        reply_to,
+        body: body.into(),
+        likes,
+        like_label: ZhihuStory::format_count(likes),
+        created_label: created_label.into(),
+        child_comment_count,
+        child_comments,
+    })
+}
+
+pub fn hydrate_answers_batch(
+    session: Option<&AuthSession>,
+    targets: Vec<(String, Option<String>, String)>,
+) -> Vec<(String, FullAnswerContent)> {
+    if targets.is_empty() {
+        return Vec::new();
+    }
+    let Ok(client) = build_feed_client(session) else {
+        return Vec::new();
+    };
+
+    let mut results = Vec::new();
+    for chunk in targets.chunks(4) {
+        let chunk_results: Vec<Option<(String, FullAnswerContent)>> = std::thread::scope(|scope| {
+            let handles: Vec<_> = chunk
+                .iter()
+                .map(|(answer_id, question_id, fallback_title)| {
+                    let client_ref = &client;
+                    scope.spawn(move || {
+                        fetch_full_answer_with_client(
+                            client_ref,
+                            answer_id,
+                            question_id.as_deref(),
+                            fallback_title,
+                        )
+                        .ok()
+                        .map(|full| (answer_id.clone(), full))
+                    })
+                })
+                .collect();
+            handles
+                .into_iter()
+                .map(|h| h.join().ok().flatten())
+                .collect()
+        });
+        for item in chunk_results.into_iter().flatten() {
+            results.push(item);
+        }
+    }
+    results
 }
 
 pub fn fetch_full_answer_by_id(
@@ -275,6 +517,15 @@ pub fn fetch_full_answer_by_id(
     fallback_title: &str,
 ) -> Result<FullAnswerContent, String> {
     let client = build_feed_client(session)?;
+    fetch_full_answer_with_client(&client, answer_id, question_id, fallback_title)
+}
+
+fn fetch_full_answer_with_client(
+    client: &Client,
+    answer_id: &str,
+    question_id: Option<&str>,
+    fallback_title: &str,
+) -> Result<FullAnswerContent, String> {
     let referer = match question_id {
         Some(qid) => format!("{ZHIHU_BASE_URL}/question/{qid}/answer/{answer_id}"),
         None => format!("{ZHIHU_BASE_URL}/answer/{answer_id}"),
@@ -283,13 +534,13 @@ pub fn fetch_full_answer_by_id(
     let api_url = format!(
         "{ZHIHU_BASE_URL}/api/v4/answers/{answer_id}?include=content,editable_content,attachment,voteup_count,comment_count,created_time,updated_time,question.title,question.detail,question.answer_count,author.headline"
     );
-    if let Ok(json) = fetch_json_api_with_referer(&client, &api_url, &referer)
+    if let Ok(json) = fetch_json_api_with_referer(client, &api_url, &referer)
         && let Some(parsed) = parse_full_answer_value(&json, fallback_title)
     {
         return Ok(parsed);
     }
 
-    if let Ok(ssr) = fetch_ssr_initial_data(&client, &referer)
+    if let Ok(ssr) = fetch_ssr_initial_data(client, &referer)
         && let Some(answer_val) =
             ssr.pointer(&format!("/initialState/entities/answers/{answer_id}"))
         && let Some(parsed) = parse_full_answer_value(answer_val, fallback_title)
@@ -348,6 +599,11 @@ fn parse_full_answer_value(target: &Value, fallback_title: &str) -> Option<FullA
         .or_else(|| target.get("voteupCount"))
         .and_then(Value::as_u64)
         .map(|n| n as u32);
+    let comment_count = target
+        .get("comment_count")
+        .or_else(|| target.get("commentCount"))
+        .and_then(Value::as_u64)
+        .map(|n| n as u32);
     let question_detail = question_obj
         .and_then(|q| q.get("detail"))
         .and_then(Value::as_str)
@@ -359,6 +615,7 @@ fn parse_full_answer_value(target: &Value, fallback_title: &str) -> Option<FullA
         paragraphs,
         stats_label: ZhihuStory::format_stats(answer_count, read_minutes),
         upvotes,
+        comment_count,
         question_detail,
     })
 }
@@ -405,35 +662,37 @@ pub fn fetch_question_answers(
 
     let order = sort.api_order();
     let mut errors = Vec::new();
-    let mut partial_fallback: Option<QuestionAnswersResult> = None;
+    let mut best_partial: Option<QuestionAnswersResult> = None;
 
-    // 1. Direct answers API returns full HTML `content` on each data[*] item.
-    let answers_url = format!(
-        "{ZHIHU_BASE_URL}/api/v4/questions/{question_id}/answers?include=data[*].is_normal,comment_count,content,editable_content,attachment,voteup_count,created_time,updated_time,question,excerpt;data[*].author.headline&limit=10&offset=0&sort_by={order}&platform=desktop"
-    );
-    match fetch_json_api_with_referer(&client, &answers_url, &referer) {
-        Ok(json) => {
-            let result = parse_question_answers_payload(
-                &json,
-                question_id,
-                fallback_title,
-                source_tab,
-                1,
-                &mut next_id,
-            );
-            if result.answers.iter().any(|a| a.has_full_content) {
-                return Ok(result);
-            }
-            if !result.answers.is_empty() && partial_fallback.is_none() {
-                partial_fallback = Some(result);
-            } else {
-                errors.push("answers API returned no answers".to_string());
-            }
+    let result_richness = |res: &QuestionAnswersResult| -> (usize, usize, usize) {
+        let full_count = res.answers.iter().filter(|a| a.has_full_content).count();
+        let excerpt_count = res
+            .answers
+            .iter()
+            .filter(|a| {
+                !a.excerpt.is_empty()
+                    && a.excerpt.as_ref() != "Click to read full answer"
+                    && !a.excerpt.contains("Open this item on Zhihu")
+            })
+            .count();
+        (full_count, excerpt_count, res.answers.len())
+    };
+
+    let consider_candidate = |best: &mut Option<QuestionAnswersResult>,
+                              candidate: QuestionAnswersResult| {
+        if candidate.answers.is_empty() {
+            return;
         }
-        Err(err) => errors.push(format!("answers API: {err}")),
-    }
+        let replace = match best {
+            None => true,
+            Some(prev) => result_richness(&candidate) > result_richness(prev),
+        };
+        if replace {
+            *best = Some(candidate);
+        }
+    };
 
-    // 2. Feeds API uses `data[*].<field>` (Zhihu maps fields onto each item's `target`).
+    // 1. Feeds API returns desktop-ordered answers with real excerpts (and full content when allowed).
     let feeds_url = format!(
         "{ZHIHU_BASE_URL}/api/v4/questions/{question_id}/feeds?include=data[*].is_normal,admin_closed_comment,comment_count,content,editable_content,attachment,voteup_count,created_time,updated_time,question,excerpt;data[*].author.headline,follower_count&limit=10&offset=0&order={order}&platform=desktop"
     );
@@ -450,13 +709,39 @@ pub fn fetch_question_answers(
             if result.answers.iter().any(|a| a.has_full_content) {
                 return Ok(result);
             }
-            if !result.answers.is_empty() && partial_fallback.is_none() {
-                partial_fallback = Some(result);
+            if !result.answers.is_empty() {
+                consider_candidate(&mut best_partial, result);
             } else {
                 errors.push("feeds API returned no answers".to_string());
             }
         }
         Err(err) => errors.push(format!("feeds API: {err}")),
+    }
+
+    // 2. Direct answers API fallback.
+    let answers_url = format!(
+        "{ZHIHU_BASE_URL}/api/v4/questions/{question_id}/answers?include=data[*].is_normal,comment_count,content,editable_content,attachment,voteup_count,created_time,updated_time,question,excerpt;data[*].author.headline&limit=10&offset=0&sort_by={order}&platform=desktop"
+    );
+    match fetch_json_api_with_referer(&client, &answers_url, &referer) {
+        Ok(json) => {
+            let result = parse_question_answers_payload(
+                &json,
+                question_id,
+                fallback_title,
+                source_tab,
+                1,
+                &mut next_id,
+            );
+            if result.answers.iter().any(|a| a.has_full_content) {
+                return Ok(result);
+            }
+            if !result.answers.is_empty() {
+                consider_candidate(&mut best_partial, result);
+            } else {
+                errors.push("answers API returned no answers".to_string());
+            }
+        }
+        Err(err) => errors.push(format!("answers API: {err}")),
     }
 
     // 3. SSR question page fallback (`js-initialData`).
@@ -472,8 +757,8 @@ pub fn fetch_question_answers(
             if result.answers.iter().any(|a| a.has_full_content) {
                 return Ok(result);
             }
-            if !result.answers.is_empty() && partial_fallback.is_none() {
-                partial_fallback = Some(result);
+            if !result.answers.is_empty() {
+                consider_candidate(&mut best_partial, result);
             } else {
                 errors.push("question page returned no answers".to_string());
             }
@@ -481,7 +766,7 @@ pub fn fetch_question_answers(
         Err(err) => errors.push(format!("SSR page: {err}")),
     }
 
-    if let Some(partial) = partial_fallback {
+    if let Some(partial) = best_partial {
         return Ok(partial);
     }
 
@@ -1006,7 +1291,9 @@ fn parse_ssr_hot_list(ssr: &Value, next_id: &mut usize) -> Vec<ZhihuStory> {
             tab: FeedTab::Hot,
             question_id,
             answer_id,
+            article_id: None,
             answer_count: 0,
+            comment_count: 0,
             hot_rank_label,
             hot_metric: hot_metric_shared,
             list_metric_label,
@@ -1031,7 +1318,6 @@ fn parse_ssr_hot_list(ssr: &Value, next_id: &mut usize) -> Vec<ZhihuStory> {
             paragraphs,
             blocks,
             callout: None,
-            comments: Vec::new(),
         });
     }
     stories
@@ -1201,6 +1487,12 @@ fn parse_target_story(
         })
         .unwrap_or(0) as u32;
 
+    let comment_count = target
+        .get("comment_count")
+        .or_else(|| target.get("commentCount"))
+        .and_then(Value::as_u64)
+        .unwrap_or(0) as u32;
+
     let url = build_web_url(target, question_obj, kind, fallback_question_id);
     let (url_qid, url_aid) = extract_ids_from_url(&url);
     let target_id = value_id_string(target.get("id"));
@@ -1216,8 +1508,13 @@ fn parse_target_story(
         _ => url_qid,
     };
     let answer_id = match kind {
-        "answer" => target_id.or(url_aid),
+        "answer" => target_id.clone().or(url_aid),
         _ => url_aid,
+    };
+    let article_id = if kind == "article" {
+        target_id.or_else(|| extract_article_id_from_url(&url))
+    } else {
+        extract_article_id_from_url(&url)
     };
 
     let timestamp = target
@@ -1275,7 +1572,9 @@ fn parse_target_story(
         tab,
         question_id,
         answer_id,
+        article_id,
         answer_count,
+        comment_count,
         hot_rank_label,
         hot_metric: hot_metric_shared,
         list_metric_label,
@@ -1296,7 +1595,6 @@ fn parse_target_story(
         paragraphs: paragraphs.into_iter().map(SharedString::from).collect(),
         blocks,
         callout: None,
-        comments: Vec::new(),
     })
 }
 
@@ -1349,6 +1647,20 @@ pub fn extract_ids_from_url(url: &str) -> (Option<String>, Option<String>) {
     }
 
     (question_id, answer_id)
+}
+
+fn extract_article_id_from_url(url: &str) -> Option<String> {
+    let clean = url.split(['?', '#']).next().unwrap_or(url);
+    let segments: Vec<&str> = clean.split('/').collect();
+    for pair in segments.windows(2) {
+        if matches!(pair[0], "p" | "articles")
+            && !pair[1].is_empty()
+            && pair[1].chars().all(|ch| ch.is_ascii_digit())
+        {
+            return Some(pair[1].to_string());
+        }
+    }
+    None
 }
 
 fn value_id_string(val: Option<&Value>) -> Option<String> {
@@ -2260,5 +2572,65 @@ mod tests {
         let html = r#"<html><body><script id="js-initialData" type="text/json">{"initialState":{"topstory":{"hotList":[]}}}</script></body></html>"#;
         let parsed = extract_initial_data_json(html).expect("should parse initialData");
         assert!(parsed.pointer("/initialState/topstory/hotList").is_some());
+    }
+
+    #[test]
+    fn parses_v5_and_v4_comments_with_nested_replies() {
+        let v5 = json!({
+            "counts": { "total_counts": 15 },
+            "paging": {
+                "is_end": false,
+                "next": "https://www.zhihu.com/api/v4/comment_v5/answers/99/root_comment?offset=20"
+            },
+            "data": [{
+                "id": "1001",
+                "content": "<p>说得很对！</p>",
+                "like_count": 42,
+                "created_time": 1700000000,
+                "is_author": true,
+                "author": { "name": "答主本人" },
+                "child_comment_count": 2,
+                "child_comments": [{
+                    "id": "1002",
+                    "content": "<p>感谢回复</p>",
+                    "like_count": 3,
+                    "created_time": 1700000500,
+                    "author": { "name": "读者甲" },
+                    "reply_to_author": { "name": "答主本人" }
+                }]
+            }]
+        });
+
+        let parsed = parse_comments_payload(&v5, 1);
+        assert_eq!(parsed.total_count, Some(15));
+        assert!(!parsed.paging.is_end);
+        assert_eq!(parsed.comments.len(), 1);
+        let root = &parsed.comments[0];
+        assert_eq!(root.id, "1001");
+        assert_eq!(root.author, "答主本人");
+        assert!(root.is_author);
+        assert_eq!(root.likes, 42);
+        assert_eq!(root.body, "说得很对！");
+        assert_eq!(root.child_comment_count, 2);
+        assert_eq!(root.child_comments.len(), 1);
+        assert_eq!(
+            root.child_comments[0].reply_to.as_ref().map(|s| s.as_ref()),
+            Some("答主本人")
+        );
+
+        let v4 = json!({
+            "paging": { "totals": 1, "is_end": true },
+            "data": [{
+                "id": 2001,
+                "content": "经典 v4 评论",
+                "vote_count": 7,
+                "author": { "member": { "name": "老用户" }, "role": "normal" }
+            }]
+        });
+        let parsed_v4 = parse_comments_payload(&v4, 1);
+        assert_eq!(parsed_v4.total_count, Some(1));
+        assert!(parsed_v4.paging.is_end);
+        assert_eq!(parsed_v4.comments[0].author, "老用户");
+        assert_eq!(parsed_v4.comments[0].likes, 7);
     }
 }

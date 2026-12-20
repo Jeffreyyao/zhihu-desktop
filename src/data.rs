@@ -77,11 +77,72 @@ pub enum ContentBlock {
     Video(MediaVideo),
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CommentTargetKind {
+    Answer,
+    Article,
+}
+
+impl CommentTargetKind {
+    pub fn cache_prefix(self) -> &'static str {
+        match self {
+            Self::Answer => "answer",
+            Self::Article => "article",
+        }
+    }
+
+    pub fn api_segment(self) -> &'static str {
+        match self {
+            Self::Answer => "answers",
+            Self::Article => "articles",
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CommentSort {
+    Top,
+    Latest,
+}
+
+impl CommentSort {
+    pub const ALL: [Self; 2] = [Self::Top, Self::Latest];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Top => "Top",
+            Self::Latest => "Latest",
+        }
+    }
+
+    pub fn v5_order(self) -> &'static str {
+        match self {
+            Self::Top => "score",
+            Self::Latest => "ts",
+        }
+    }
+
+    pub fn v4_order(self) -> &'static str {
+        match self {
+            Self::Top => "normal",
+            Self::Latest => "reverse",
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Comment {
+    pub id: String,
     pub author: SharedString,
+    pub author_initials: SharedString,
+    pub is_author: bool,
+    pub reply_to: Option<SharedString>,
     pub body: SharedString,
-    pub meta_label: SharedString,
+    pub likes: u32,
+    pub like_label: SharedString,
+    pub created_label: SharedString,
+    pub child_comment_count: u32,
+    pub child_comments: Vec<Comment>,
 }
 
 #[derive(Debug, Clone)]
@@ -90,7 +151,9 @@ pub struct ZhihuStory {
     pub tab: FeedTab,
     pub question_id: Option<String>,
     pub answer_id: Option<String>,
+    pub article_id: Option<String>,
     pub answer_count: u32,
+    pub comment_count: u32,
     pub hot_rank_label: Option<SharedString>,
     pub hot_metric: Option<SharedString>,
     pub list_metric_label: SharedString,
@@ -111,7 +174,6 @@ pub struct ZhihuStory {
     pub paragraphs: Vec<SharedString>,
     pub blocks: Vec<ContentBlock>,
     pub callout: Option<SharedString>,
-    pub comments: Vec<Comment>,
 }
 
 impl ZhihuStory {
@@ -135,6 +197,16 @@ impl ZhihuStory {
         self.upvote_label = Self::format_count(self.upvotes);
         if self.hot_metric.is_none() {
             self.list_metric_label = format!("▲ {}", self.upvote_label).into();
+        }
+    }
+
+    pub fn comment_target(&self) -> Option<(CommentTargetKind, String)> {
+        if let Some(ref aid) = self.answer_id {
+            Some((CommentTargetKind::Answer, aid.clone()))
+        } else if let Some(ref article_id) = self.article_id {
+            Some((CommentTargetKind::Article, article_id.clone()))
+        } else {
+            None
         }
     }
 
