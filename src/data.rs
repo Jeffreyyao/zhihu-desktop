@@ -96,6 +96,56 @@ impl TopicFilter {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum AnswerSort {
+    Default,
+    Updated,
+}
+
+impl AnswerSort {
+    pub const ALL: [Self; 2] = [Self::Default, Self::Updated];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Default => "Default",
+            Self::Updated => "Latest",
+        }
+    }
+
+    pub fn api_order(self) -> &'static str {
+        match self {
+            Self::Default => "default",
+            Self::Updated => "updated",
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct MediaImage {
+    pub url: SharedString,
+    pub caption: Option<SharedString>,
+    pub width: Option<u32>,
+    pub height: Option<u32>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct MediaVideo {
+    pub title: SharedString,
+    pub page_url: SharedString,
+    pub play_url: Option<SharedString>,
+    pub lens_id: Option<String>,
+    pub poster_url: Option<SharedString>,
+    pub width: Option<u32>,
+    pub height: Option<u32>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ContentBlock {
+    Paragraph(SharedString),
+    Image(MediaImage),
+    Video(MediaVideo),
+}
+
 #[derive(Debug, Clone)]
 pub struct Comment {
     pub author: SharedString,
@@ -108,6 +158,9 @@ pub struct ZhihuStory {
     pub id: usize,
     pub tab: FeedTab,
     pub topic: TopicFilter,
+    pub question_id: Option<String>,
+    pub answer_id: Option<String>,
+    pub answer_count: u32,
     pub hot_rank_label: Option<SharedString>,
     pub hot_metric: Option<SharedString>,
     pub list_metric_label: SharedString,
@@ -125,6 +178,7 @@ pub struct ZhihuStory {
     pub published_at: SharedString,
     pub url: SharedString,
     pub paragraphs: Vec<SharedString>,
+    pub blocks: Vec<ContentBlock>,
     pub callout: Option<SharedString>,
     pub comments: Vec<Comment>,
 }

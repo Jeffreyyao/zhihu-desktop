@@ -9,6 +9,10 @@ pub const PAPER_ICON: &str = "icons/paper.svg";
 pub const DIMMED_ICON: &str = "icons/dimmed.svg";
 pub const MOON_ICON: &str = "icons/moon.svg";
 pub const CHEVRON_DOWN_ICON: &str = "icons/chevron-down.svg";
+pub const ARROW_LEFT_ICON: &str = "icons/arrow-left.svg";
+pub const ARROW_RIGHT_ICON: &str = "icons/arrow-right.svg";
+pub const PLAY_ICON: &str = "icons/play.svg";
+pub const EXTERNAL_LINK_ICON: &str = "icons/external-link.svg";
 pub const CHECK_ICON: &str = "icons/check.svg";
 pub const SPINNER_ICON: &str = "icons/spinner.svg";
 
@@ -47,6 +51,22 @@ const CHEVRON_DOWN_SVG: &str = r#"<svg xmlns="http://www.w3.org/2000/svg" width=
   <path d="M4.25 6.25L8 10L11.75 6.25" stroke="black" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"/>
 </svg>"#;
 
+const ARROW_LEFT_SVG: &str = r#"<svg xmlns="http://www.w3.org/2000/svg" width="16" height="16" viewBox="0 0 16 16" fill="none">
+  <path d="M12.5 8H3.75M7.5 4.25L3.75 8L7.5 11.75" stroke="black" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round"/>
+</svg>"#;
+
+const ARROW_RIGHT_SVG: &str = r#"<svg xmlns="http://www.w3.org/2000/svg" width="16" height="16" viewBox="0 0 16 16" fill="none">
+  <path d="M3.5 8H12.25M8.5 4.25L12.25 8L8.5 11.75" stroke="black" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round"/>
+</svg>"#;
+
+const PLAY_SVG: &str = r#"<svg xmlns="http://www.w3.org/2000/svg" width="16" height="16" viewBox="0 0 16 16" fill="none">
+  <path d="M5 3.5L13 8L5 12.5V3.5Z" fill="black"/>
+</svg>"#;
+
+const EXTERNAL_LINK_SVG: &str = r#"<svg xmlns="http://www.w3.org/2000/svg" width="16" height="16" viewBox="0 0 16 16" fill="none">
+  <path d="M9.5 2.75H13.25V6.5M13 3L7.25 8.75M11.5 9V12.25C11.5 12.8 11.05 13.25 10.5 13.25H3.75C3.2 13.25 2.75 12.8 2.75 12.25V5.5C2.75 4.95 3.2 4.5 3.75 4.5H7" stroke="black" stroke-width="1.3" stroke-linecap="round" stroke-linejoin="round"/>
+</svg>"#;
+
 const CHECK_SVG: &str = r#"<svg xmlns="http://www.w3.org/2000/svg" width="16" height="16" viewBox="0 0 16 16" fill="none">
   <path d="M3.5 8.25L6.5 11.25L12.75 4.75" stroke="black" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"/>
 </svg>"#;
@@ -68,6 +88,10 @@ impl AssetSource for IconAssets {
             DIMMED_ICON => Some(DIMMED_SVG.as_bytes()),
             MOON_ICON => Some(MOON_SVG.as_bytes()),
             CHEVRON_DOWN_ICON => Some(CHEVRON_DOWN_SVG.as_bytes()),
+            ARROW_LEFT_ICON => Some(ARROW_LEFT_SVG.as_bytes()),
+            ARROW_RIGHT_ICON => Some(ARROW_RIGHT_SVG.as_bytes()),
+            PLAY_ICON => Some(PLAY_SVG.as_bytes()),
+            EXTERNAL_LINK_ICON => Some(EXTERNAL_LINK_SVG.as_bytes()),
             CHECK_ICON => Some(CHECK_SVG.as_bytes()),
             SPINNER_ICON => Some(SPINNER_SVG.as_bytes()),
             _ => None,
@@ -85,6 +109,10 @@ impl AssetSource for IconAssets {
                 DIMMED_ICON.into(),
                 MOON_ICON.into(),
                 CHEVRON_DOWN_ICON.into(),
+                ARROW_LEFT_ICON.into(),
+                ARROW_RIGHT_ICON.into(),
+                PLAY_ICON.into(),
+                EXTERNAL_LINK_ICON.into(),
                 CHECK_ICON.into(),
                 SPINNER_ICON.into(),
             ])

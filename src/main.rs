@@ -5,6 +5,7 @@ mod data;
 mod feed;
 mod icons;
 mod login_webview;
+mod media;
 mod theme;
 mod ui;
 mod window_state;
@@ -97,6 +98,14 @@ fn main() {
     if let Some(result_path) = login_webview::parse_login_webview_arg() {
         if let Err(err) = login_webview::run_login_webview(result_path) {
             eprintln!("zhihu-desktop login webview error: {err}");
+            std::process::exit(1);
+        }
+        return;
+    }
+
+    if let Some(media_config_path) = media::parse_media_player_arg() {
+        if let Err(err) = media::run_media_player(media_config_path) {
+            eprintln!("zhihu-desktop media player error: {err}");
             std::process::exit(1);
         }
         return;

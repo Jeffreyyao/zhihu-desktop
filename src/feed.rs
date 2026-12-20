@@ -9,7 +9,7 @@ use reqwest::header::{ACCEPT, ACCEPT_LANGUAGE, HeaderMap, HeaderValue, ORIGIN, R
 use serde_json::Value;
 
 use crate::auth::AuthSession;
-use crate::data::{FeedTab, TopicFilter, ZhihuStory};
+use crate::data::{AnswerSort, ContentBlock, FeedTab, MediaImage, MediaVideo, TopicFilter, ZhihuStory};
 
 const ZHIHU_BASE_URL: &str = "https://www.zhihu.com";
 const RECOMMEND_API_URL: &str =
@@ -69,19 +69,31 @@ pub struct TabPageResult {
     pub next_story_id: usize,
 }
 
-fn build_feed_client(session: &AuthSession) -> Result<Client, String> {
+#[derive(Debug, Clone)]
+pub struct QuestionAnswersResult {
+    pub answers: Vec<ZhihuStory>,
+    pub question_title: Option<String>,
+    pub question_detail: Option<String>,
+    pub total_answers: Option<u32>,
+    pub paging: TabPageState,
+    pub next_story_id: usize,
+}
+
+fn build_feed_client(session: Option<&AuthSession>) -> Result<Client, String> {
     let jar = Arc::new(Jar::default());
     let base_url = Url::parse(ZHIHU_BASE_URL).expect("static Zhihu URL is valid");
 
-    if !session.cookie_header.trim().is_empty() {
-        for part in session.cookie_header.split(';') {
-            let trimmed = part.trim();
-            if trimmed.contains('=') {
-                jar.add_cookie_str(trimmed, &base_url);
+    if let Some(session) = session {
+        if !session.cookie_header.trim().is_empty() {
+            for part in session.cookie_header.split(';') {
+                let trimmed = part.trim();
+                if trimmed.contains('=') {
+                    jar.add_cookie_str(trimmed, &base_url);
+                }
             }
+        } else if !session.z_c0.trim().is_empty() {
+            jar.add_cookie_str(&format!("z_c0={}", session.z_c0.trim()), &base_url);
         }
-    } else if !session.z_c0.trim().is_empty() {
-        jar.add_cookie_str(&format!("z_c0={}", session.z_c0.trim()), &base_url);
     }
 
     let mut headers = HeaderMap::new();
@@ -100,7 +112,7 @@ fn build_feed_client(session: &AuthSession) -> Result<Client, String> {
 }
 
 pub fn fetch_user_feeds(session: &AuthSession) -> Result<FeedSyncResult, String> {
-    let client = build_feed_client(session)?;
+    let client = build_feed_client(Some(session))?;
     let mut all_stories = Vec::new();
     let mut warnings = Vec::new();
     let mut pagination = FeedPagination::default();
@@ -183,7 +195,7 @@ pub fn fetch_more_for_tab(
         });
     }
 
-    let client = build_feed_client(session)?;
+    let client = build_feed_client(Some(session))?;
     let next_page_num = page_state.page_number.saturating_add(1).max(2);
 
     match tab {
@@ -247,10 +259,127 @@ pub fn fetch_more_for_tab(
     }
 }
 
+pub fn fetch_question_answers(
+    session: Option<&AuthSession>,
+    question_id: &str,
+    fallback_title: &str,
+    source_tab: FeedTab,
+    sort: AnswerSort,
+    page_state: Option<&TabPageState>,
+    mut next_id: usize,
+) -> Result<QuestionAnswersResult, String> {
+    if let Some(state) = page_state
+        && state.is_end
+    {
+        return Ok(QuestionAnswersResult {
+            answers: Vec::new(),
+            question_title: None,
+            question_detail: None,
+            total_answers: None,
+            paging: state.clone(),
+            next_story_id: next_id,
+        });
+    }
+
+    let client = build_feed_client(session)?;
+    let referer = format!("{ZHIHU_BASE_URL}/question/{question_id}");
+    let next_page_num = page_state
+        .map(|p| p.page_number.saturating_add(1).max(2))
+        .unwrap_or(1);
+
+    if let Some(next_url) = page_state.and_then(|p| p.next_url.as_deref()) {
+        let json = fetch_json_api_with_referer(&client, next_url, &referer)?;
+        return Ok(parse_question_answers_payload(
+            &json,
+            question_id,
+            fallback_title,
+            source_tab,
+            next_page_num,
+            &mut next_id,
+        ));
+    }
+
+    let order = sort.api_order();
+    let feeds_url = format!(
+        "{ZHIHU_BASE_URL}/api/v4/questions/{question_id}/feeds?include=data[*].is_normal,comment_count,content,voteup_count,created_time,updated_time,question,excerpt;data[*].author.headline,follower_count&limit=10&offset=0&order={order}&platform=desktop"
+    );
+    let mut errors = Vec::new();
+
+    match fetch_json_api_with_referer(&client, &feeds_url, &referer) {
+        Ok(json) => {
+            let result = parse_question_answers_payload(
+                &json,
+                question_id,
+                fallback_title,
+                source_tab,
+                1,
+                &mut next_id,
+            );
+            if !result.answers.is_empty() {
+                return Ok(result);
+            }
+            errors.push("feeds API returned no answers".to_string());
+        }
+        Err(err) => errors.push(format!("feeds API: {err}")),
+    }
+
+    let answers_url = format!(
+        "{ZHIHU_BASE_URL}/api/v4/questions/{question_id}/answers?include=data[*].is_normal,comment_count,content,voteup_count,created_time,updated_time,question,excerpt;data[*].author.headline&limit=10&offset=0&sort_by={order}&platform=desktop"
+    );
+    match fetch_json_api_with_referer(&client, &answers_url, &referer) {
+        Ok(json) => {
+            let result = parse_question_answers_payload(
+                &json,
+                question_id,
+                fallback_title,
+                source_tab,
+                1,
+                &mut next_id,
+            );
+            if !result.answers.is_empty() {
+                return Ok(result);
+            }
+            errors.push("answers API returned no answers".to_string());
+        }
+        Err(err) => errors.push(format!("answers API: {err}")),
+    }
+
+    match fetch_ssr_initial_data(&client, &referer) {
+        Ok(ssr) => {
+            let result = parse_ssr_question_answers(
+                &ssr,
+                question_id,
+                fallback_title,
+                source_tab,
+                &mut next_id,
+            );
+            if !result.answers.is_empty() {
+                return Ok(result);
+            }
+            errors.push("question page returned no answers".to_string());
+        }
+        Err(err) => errors.push(format!("SSR page: {err}")),
+    }
+
+    Err(format!(
+        "Unable to load answers for question {question_id} ({})",
+        errors.join(" · ")
+    ))
+}
+
 fn fetch_json_api(client: &Client, url: &str) -> Result<Value, String> {
+    fetch_json_api_with_referer(client, url, "https://www.zhihu.com/")
+}
+
+fn fetch_json_api_with_referer(
+    client: &Client,
+    url: &str,
+    referer: &str,
+) -> Result<Value, String> {
     let resp = client
         .get(url)
         .header("x-requested-with", "fetch")
+        .header(REFERER, referer)
         .send()
         .map_err(|err| format!("network error: {err}"))?;
     let status = resp.status();
@@ -415,6 +544,189 @@ pub fn extract_initial_data_json(html: &str) -> Option<Value> {
     serde_json::from_str(json_slice).ok()
 }
 
+pub fn parse_question_answers_payload(
+    payload: &Value,
+    question_id: &str,
+    fallback_title: &str,
+    source_tab: FeedTab,
+    page_number: u32,
+    next_id: &mut usize,
+) -> QuestionAnswersResult {
+    let mut answers = Vec::new();
+    let mut question_title: Option<String> = None;
+    let mut question_detail: Option<String> = None;
+    let mut total_answers = payload
+        .pointer("/paging/totals")
+        .and_then(Value::as_u64)
+        .map(|n| n as u32);
+
+    if let Some(data) = payload.get("data").and_then(Value::as_array) {
+        for item in data {
+            let target = item.get("target").unwrap_or(item);
+            if let Some(q) = target.get("question") {
+                if question_title.is_none() {
+                    question_title = q
+                        .get("title")
+                        .and_then(Value::as_str)
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .map(str::to_owned);
+                }
+                if question_detail.is_none() {
+                    question_detail = q
+                        .get("detail")
+                        .and_then(Value::as_str)
+                        .map(|html| html_to_paragraphs(html).join("\n"))
+                        .filter(|s| !s.trim().is_empty());
+                }
+                if total_answers.is_none() {
+                    total_answers = q
+                        .get("answer_count")
+                        .or_else(|| q.get("answerCount"))
+                        .and_then(Value::as_u64)
+                        .map(|n| n as u32);
+                }
+            }
+
+            if let Some(mut story) = parse_target_story(
+                target,
+                source_tab,
+                None,
+                None,
+                Some(question_id),
+                Some(fallback_title),
+                next_id,
+            ) {
+                if story.question_id.is_none() {
+                    story.question_id = Some(question_id.to_string());
+                }
+                answers.push(story);
+            }
+        }
+    }
+
+    let paging = parse_paging(payload, page_number, answers.is_empty());
+
+    QuestionAnswersResult {
+        answers,
+        question_title,
+        question_detail,
+        total_answers,
+        paging,
+        next_story_id: *next_id,
+    }
+}
+
+pub fn parse_ssr_question_answers(
+    ssr: &Value,
+    question_id: &str,
+    fallback_title: &str,
+    source_tab: FeedTab,
+    next_id: &mut usize,
+) -> QuestionAnswersResult {
+    let question_entity = ssr.pointer(&format!("/initialState/entities/questions/{question_id}"));
+    let question_title = question_entity
+        .and_then(|q| q.get("title"))
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_owned);
+    let question_detail = question_entity
+        .and_then(|q| q.get("detail"))
+        .and_then(Value::as_str)
+        .map(|html| html_to_paragraphs(html).join("\n"))
+        .filter(|s| !s.trim().is_empty());
+    let total_answers = question_entity
+        .and_then(|q| q.get("answerCount").or_else(|| q.get("answer_count")))
+        .and_then(Value::as_u64)
+        .map(|n| n as u32);
+
+    let mut answers = Vec::new();
+    let answers_map = ssr
+        .pointer("/initialState/entities/answers")
+        .and_then(Value::as_object);
+
+    if let Some(answers_map) = answers_map {
+        let ordered_ids: Vec<String> = ssr
+            .pointer(&format!("/initialState/question/answers/{question_id}/ids"))
+            .and_then(Value::as_array)
+            .map(|ids| {
+                ids.iter()
+                    .filter_map(|v| value_id_string(Some(v)))
+                    .collect()
+            })
+            .unwrap_or_default();
+
+        let title_hint = question_title.as_deref().unwrap_or(fallback_title);
+        if !ordered_ids.is_empty() {
+            for aid in ordered_ids {
+                if let Some(answer_val) = answers_map.get(&aid)
+                    && let Some(mut story) = parse_target_story(
+                        answer_val,
+                        source_tab,
+                        None,
+                        None,
+                        Some(question_id),
+                        Some(title_hint),
+                        next_id,
+                    )
+                {
+                    if story.question_id.is_none() {
+                        story.question_id = Some(question_id.to_string());
+                    }
+                    answers.push(story);
+                }
+            }
+        } else {
+            for answer_val in answers_map.values() {
+                let belongs_to_question = answer_val
+                    .pointer("/question/id")
+                    .and_then(|v| value_id_string(Some(v)))
+                    .map(|qid| qid == question_id)
+                    .unwrap_or(true);
+                if belongs_to_question
+                    && let Some(mut story) = parse_target_story(
+                        answer_val,
+                        source_tab,
+                        None,
+                        None,
+                        Some(question_id),
+                        Some(title_hint),
+                        next_id,
+                    )
+                {
+                    if story.question_id.is_none() {
+                        story.question_id = Some(question_id.to_string());
+                    }
+                    answers.push(story);
+                }
+            }
+        }
+    }
+
+    let next_url = ssr
+        .pointer(&format!("/initialState/question/answers/{question_id}/next"))
+        .and_then(Value::as_str)
+        .and_then(normalize_paging_url);
+    let is_end = ssr
+        .pointer(&format!("/initialState/question/answers/{question_id}/isEnd"))
+        .and_then(Value::as_bool)
+        .unwrap_or(next_url.is_none());
+
+    QuestionAnswersResult {
+        answers,
+        question_title,
+        question_detail,
+        total_answers,
+        paging: TabPageState {
+            next_url,
+            page_number: 1,
+            is_end,
+        },
+        next_story_id: *next_id,
+    }
+}
+
 pub fn parse_feed_items_array(
     payload: &Value,
     tab: FeedTab,
@@ -427,7 +739,7 @@ pub fn parse_feed_items_array(
     let mut stories = Vec::new();
     for item in data {
         let target = item.get("target").unwrap_or(item);
-        if let Some(story) = parse_target_story(target, tab, None, None, next_id) {
+        if let Some(story) = parse_target_story(target, tab, None, None, None, None, next_id) {
             stories.push(story);
         }
     }
@@ -453,7 +765,9 @@ pub fn parse_hot_list_api(payload: &Value, next_id: &mut usize) -> Vec<ZhihuStor
             .filter(|s| !s.trim().is_empty())
             .map(str::to_owned);
         let target = item.get("target").unwrap_or(item);
-        if let Some(story) = parse_target_story(target, FeedTab::Hot, rank, metric, next_id) {
+        if let Some(story) =
+            parse_target_story(target, FeedTab::Hot, rank, metric, None, None, next_id)
+        {
             stories.push(story);
         }
     }
@@ -535,7 +849,28 @@ fn parse_ssr_hot_list(ssr: &Value, next_id: &mut usize) -> Vec<ZhihuStory> {
         } else {
             vec![SharedString::from(excerpt.to_string())]
         };
+        let mut blocks: Vec<ContentBlock> = paragraphs
+            .iter()
+            .cloned()
+            .map(ContentBlock::Paragraph)
+            .collect();
+        if let Some(thumb) = target
+            .pointer("/imageArea/url")
+            .and_then(Value::as_str)
+            .and_then(normalize_media_url)
+        {
+            blocks.insert(
+                0,
+                ContentBlock::Image(MediaImage {
+                    url: thumb.into(),
+                    caption: None,
+                    width: None,
+                    height: None,
+                }),
+            );
+        }
 
+        let (question_id, answer_id) = extract_ids_from_url(&url);
         let topic = TopicFilter::classify_text(title);
         let hot_rank = u8::try_from(idx + 1).ok();
         let hot_rank_label = hot_rank.map(|r| SharedString::from(format!("#{r}")));
@@ -547,6 +882,9 @@ fn parse_ssr_hot_list(ssr: &Value, next_id: &mut usize) -> Vec<ZhihuStory> {
             id,
             tab: FeedTab::Hot,
             topic,
+            question_id,
+            answer_id,
+            answer_count: 0,
             hot_rank_label,
             hot_metric: hot_metric_shared,
             list_metric_label,
@@ -568,6 +906,7 @@ fn parse_ssr_hot_list(ssr: &Value, next_id: &mut usize) -> Vec<ZhihuStory> {
             published_at: "热榜".into(),
             url: url.into(),
             paragraphs,
+            blocks,
             callout: None,
             comments: Vec::new(),
         });
@@ -583,7 +922,7 @@ fn parse_ssr_entities(ssr: &Value, tab: FeedTab, next_id: &mut usize) -> Vec<Zhi
         .and_then(Value::as_object)
     {
         for answer in answers.values().take(15) {
-            if let Some(story) = parse_target_story(answer, tab, None, None, next_id) {
+            if let Some(story) = parse_target_story(answer, tab, None, None, None, None, next_id) {
                 stories.push(story);
             }
         }
@@ -595,7 +934,7 @@ fn parse_ssr_entities(ssr: &Value, tab: FeedTab, next_id: &mut usize) -> Vec<Zhi
             .and_then(Value::as_object)
     {
         for article in articles.values().take(15) {
-            if let Some(story) = parse_target_story(article, tab, None, None, next_id) {
+            if let Some(story) = parse_target_story(article, tab, None, None, None, None, next_id) {
                 stories.push(story);
             }
         }
@@ -609,6 +948,8 @@ fn parse_target_story(
     tab: FeedTab,
     hot_rank: Option<u8>,
     hot_metric: Option<String>,
+    fallback_question_id: Option<&str>,
+    fallback_title: Option<&str>,
     next_id: &mut usize,
 ) -> Option<ZhihuStory> {
     let kind = target
@@ -625,6 +966,7 @@ fn parse_target_story(
         .and_then(|q| q.get("title"))
         .and_then(Value::as_str)
         .or_else(|| target.get("title").and_then(Value::as_str))
+        .or(fallback_title)
         .unwrap_or("")
         .trim();
 
@@ -640,17 +982,41 @@ fn parse_target_story(
     let excerpt_clean = html_to_paragraphs(raw_excerpt).join(" ");
 
     let content_html = target.get("content").and_then(Value::as_str).unwrap_or("");
-    let mut paragraphs = html_to_paragraphs(content_html);
-    if paragraphs.is_empty() {
+    let mut blocks = html_to_blocks(content_html);
+    if let Some(attachment_video) = extract_target_attachment_video(target, title) {
+        let already_present = blocks.iter().any(|b| match b {
+            ContentBlock::Video(v) => {
+                (attachment_video.lens_id.is_some() && v.lens_id == attachment_video.lens_id)
+                    || v.page_url == attachment_video.page_url
+            }
+            _ => false,
+        });
+        if !already_present {
+            blocks.insert(0, ContentBlock::Video(attachment_video));
+        }
+    }
+    if blocks.is_empty() {
         if !excerpt_clean.is_empty() {
-            paragraphs.push(excerpt_clean.clone());
+            blocks.push(ContentBlock::Paragraph(excerpt_clean.clone().into()));
         } else if let Some(metric) = &hot_metric {
-            paragraphs.push(format!(
-                "{metric} · Open link on Zhihu to read full discussion."
+            blocks.push(ContentBlock::Paragraph(
+                format!("{metric} · Open link on Zhihu to read full discussion.").into(),
             ));
         } else {
-            paragraphs.push("Open this item on Zhihu to view full content.".to_string());
+            blocks.push(ContentBlock::Paragraph(
+                "Open this item on Zhihu to view full content.".into(),
+            ));
         }
+    }
+    let mut paragraphs: Vec<String> = blocks
+        .iter()
+        .filter_map(|b| match b {
+            ContentBlock::Paragraph(p) => Some(p.to_string()),
+            _ => None,
+        })
+        .collect();
+    if paragraphs.is_empty() && !excerpt_clean.is_empty() {
+        paragraphs.push(excerpt_clean.clone());
     }
 
     let author_obj = target
@@ -680,23 +1046,56 @@ fn parse_target_story(
 
     let upvotes = target
         .get("voteup_count")
+        .or_else(|| target.get("voteupCount"))
         .and_then(Value::as_u64)
-        .or_else(|| target.get("follower_count").and_then(Value::as_u64))
+        .or_else(|| {
+            target
+                .get("follower_count")
+                .or_else(|| target.get("followerCount"))
+                .and_then(Value::as_u64)
+        })
         .unwrap_or(0) as u32;
 
     let answer_count = question_obj
-        .and_then(|q| q.get("answer_count"))
+        .and_then(|q| q.get("answer_count").or_else(|| q.get("answerCount")))
         .and_then(Value::as_u64)
-        .or_else(|| target.get("answer_count").and_then(Value::as_u64))
-        .or_else(|| target.get("comment_count").and_then(Value::as_u64))
+        .or_else(|| {
+            target
+                .get("answer_count")
+                .or_else(|| target.get("answerCount"))
+                .and_then(Value::as_u64)
+        })
         .unwrap_or(0) as u32;
 
-    let url = build_web_url(target, question_obj, kind);
+    let url = build_web_url(target, question_obj, kind, fallback_question_id);
+    let (url_qid, url_aid) = extract_ids_from_url(&url);
+    let target_id = value_id_string(target.get("id"));
+    let question_id = match kind {
+        "question" => target_id
+            .clone()
+            .or_else(|| fallback_question_id.map(str::to_owned))
+            .or(url_qid),
+        "answer" => question_obj
+            .and_then(|q| value_id_string(q.get("id")))
+            .or_else(|| fallback_question_id.map(str::to_owned))
+            .or(url_qid),
+        _ => url_qid,
+    };
+    let answer_id = match kind {
+        "answer" => target_id.or(url_aid),
+        _ => url_aid,
+    };
 
     let timestamp = target
         .get("updated_time")
+        .or_else(|| target.get("updatedTime"))
         .and_then(Value::as_u64)
-        .or_else(|| target.get("created_time").and_then(Value::as_u64))
+        .or_else(|| {
+            target
+                .get("created_time")
+                .or_else(|| target.get("createdTime"))
+                .and_then(Value::as_u64)
+        })
         .or_else(|| target.get("created").and_then(Value::as_u64));
     let published_at = timestamp
         .map(format_relative_time)
@@ -738,6 +1137,9 @@ fn parse_target_story(
         id,
         tab,
         topic,
+        question_id,
+        answer_id,
+        answer_count,
         hot_rank_label,
         hot_metric: hot_metric_shared,
         list_metric_label,
@@ -755,14 +1157,22 @@ fn parse_target_story(
         published_at: published_at.into(),
         url: url.into(),
         paragraphs: paragraphs.into_iter().map(SharedString::from).collect(),
+        blocks,
         callout: None,
         comments: Vec::new(),
     })
 }
 
-fn build_web_url(target: &Value, question_obj: Option<&Value>, kind: &str) -> String {
+fn build_web_url(
+    target: &Value,
+    question_obj: Option<&Value>,
+    kind: &str,
+    fallback_question_id: Option<&str>,
+) -> String {
     let target_id = value_id_string(target.get("id"));
-    let question_id = question_obj.and_then(|q| value_id_string(q.get("id")));
+    let question_id = question_obj
+        .and_then(|q| value_id_string(q.get("id")))
+        .or_else(|| fallback_question_id.map(str::to_owned));
 
     match kind {
         "answer" => match (question_id, target_id) {
@@ -780,6 +1190,28 @@ fn build_web_url(target: &Value, question_obj: Option<&Value>, kind: &str) -> St
         },
         _ => normalize_zhihu_url(target.get("url").and_then(Value::as_str)),
     }
+}
+
+pub fn extract_ids_from_url(url: &str) -> (Option<String>, Option<String>) {
+    let mut question_id = None;
+    let mut answer_id = None;
+
+    let clean = url.split(['?', '#']).next().unwrap_or(url);
+    let segments: Vec<&str> = clean.split('/').collect();
+    for pair in segments.windows(2) {
+        let key = pair[0];
+        let val = pair[1];
+        if val.is_empty() || !val.chars().all(|ch| ch.is_ascii_digit()) {
+            continue;
+        }
+        if matches!(key, "question" | "questions") && question_id.is_none() {
+            question_id = Some(val.to_string());
+        } else if matches!(key, "answer" | "answers") && answer_id.is_none() {
+            answer_id = Some(val.to_string());
+        }
+    }
+
+    (question_id, answer_id)
 }
 
 fn value_id_string(val: Option<&Value>) -> Option<String> {
@@ -827,6 +1259,589 @@ fn format_relative_time(epoch_secs: u64) -> String {
     } else {
         format!("{} 天前", diff / 86_400)
     }
+}
+
+pub fn html_to_blocks(html: &str) -> Vec<ContentBlock> {
+    if html.trim().is_empty() {
+        return Vec::new();
+    }
+
+    let mut blocks = Vec::new();
+    let mut text_buf = String::new();
+    let mut seen_images: std::collections::HashSet<String> = std::collections::HashSet::new();
+    let mut cursor = 0usize;
+
+    while cursor < html.len() {
+        let rest = &html[cursor..];
+        let Some(lt_rel) = rest.find('<') else {
+            text_buf.push_str(rest);
+            break;
+        };
+
+        if lt_rel > 0 {
+            text_buf.push_str(&rest[..lt_rel]);
+        }
+
+        let tag_start = cursor + lt_rel;
+        let after_lt = &html[tag_start..];
+        let Some(gt_rel) = find_tag_end(after_lt) else {
+            text_buf.push_str(after_lt);
+            break;
+        };
+        let tag_end = tag_start + gt_rel + 1;
+        let raw_tag = &html[tag_start..tag_end];
+        let tag_name = parse_tag_name(raw_tag);
+
+        match tag_name.as_str() {
+            "script" | "style" | "noscript" => {
+                if !raw_tag.ends_with("/>")
+                    && let Some(close_end) = find_closing_tag_end(html, tag_end, &tag_name)
+                {
+                    cursor = close_end;
+                    continue;
+                }
+                cursor = tag_end;
+            }
+            "figure" => {
+                flush_text_blocks(&mut text_buf, &mut blocks);
+                let inner_end = find_closing_tag_end(html, tag_end, "figure").unwrap_or(tag_end);
+                let inner_html = &html[tag_end..inner_end.min(html.len())];
+                if let Some(img) = parse_figure_image(inner_html)
+                    && seen_images.insert(img.url.to_string())
+                {
+                    blocks.push(ContentBlock::Image(img));
+                }
+                cursor = inner_end;
+            }
+            "video" => {
+                flush_text_blocks(&mut text_buf, &mut blocks);
+                let inner_end = if raw_tag.ends_with("/>") {
+                    tag_end
+                } else {
+                    find_closing_tag_end(html, tag_end, "video").unwrap_or(tag_end)
+                };
+                let inner_html = &html[tag_end..inner_end.min(html.len())];
+                if let Some(video) = parse_video_tag(raw_tag, inner_html) {
+                    blocks.push(ContentBlock::Video(video));
+                }
+                cursor = inner_end;
+            }
+            "a" if is_zhihu_video_box(raw_tag) => {
+                flush_text_blocks(&mut text_buf, &mut blocks);
+                let inner_end = find_closing_tag_end(html, tag_end, "a").unwrap_or(tag_end);
+                let inner_html = &html[tag_end..inner_end.min(html.len())];
+                if let Some(video) = parse_zhihu_video_box(raw_tag, inner_html) {
+                    blocks.push(ContentBlock::Video(video));
+                }
+                cursor = inner_end;
+            }
+            "img" => {
+                if let Some(img) = parse_img_tag(raw_tag, None)
+                    && seen_images.insert(img.url.to_string())
+                {
+                    flush_text_blocks(&mut text_buf, &mut blocks);
+                    blocks.push(ContentBlock::Image(img));
+                }
+                cursor = tag_end;
+            }
+            "br" | "/p" | "/div" | "/li" | "/blockquote" | "/h1" | "/h2" | "/h3" | "/h4"
+            | "/tr" => {
+                text_buf.push('\n');
+                cursor = tag_end;
+            }
+            _ => {
+                cursor = tag_end;
+            }
+        }
+    }
+
+    flush_text_blocks(&mut text_buf, &mut blocks);
+    blocks
+}
+
+fn flush_text_blocks(text_buf: &mut String, blocks: &mut Vec<ContentBlock>) {
+    if text_buf.trim().is_empty() {
+        text_buf.clear();
+        return;
+    }
+    let decoded = decode_html_entities(text_buf);
+    for line in decoded.lines() {
+        let cleaned = line
+            .split_whitespace()
+            .collect::<Vec<_>>()
+            .join(" ")
+            .trim()
+            .to_string();
+        if !cleaned.is_empty() {
+            blocks.push(ContentBlock::Paragraph(cleaned.into()));
+        }
+    }
+    text_buf.clear();
+}
+
+fn find_tag_end(s: &str) -> Option<usize> {
+    let mut quote: Option<u8> = None;
+    for (idx, byte) in s.bytes().enumerate() {
+        match quote {
+            Some(q) if byte == q => quote = None,
+            Some(_) => {}
+            None => match byte {
+                b'"' | b'\'' => quote = Some(byte),
+                b'>' => return Some(idx),
+                _ => {}
+            },
+        }
+    }
+    None
+}
+
+fn parse_tag_name(raw_tag: &str) -> String {
+    let inner = raw_tag
+        .trim_start_matches('<')
+        .trim_end_matches('>')
+        .trim();
+    if let Some(rest) = inner.strip_prefix('/') {
+        let name = rest
+            .trim_start()
+            .split(|ch: char| ch.is_ascii_whitespace() || ch == '/')
+            .next()
+            .unwrap_or("");
+        format!("/{}", name.to_ascii_lowercase())
+    } else {
+        inner
+            .split(|ch: char| ch.is_ascii_whitespace() || ch == '/')
+            .next()
+            .unwrap_or("")
+            .to_ascii_lowercase()
+    }
+}
+
+fn find_closing_tag_end(html: &str, from: usize, tag_name: &str) -> Option<usize> {
+    let needle = format!("</{}", tag_name.to_ascii_lowercase());
+    let hay = &html[from..];
+    let lower = hay.to_ascii_lowercase();
+    let rel = lower.find(&needle)?;
+    let close_start = from + rel;
+    let after = &html[close_start..];
+    let gt = after.find('>')?;
+    Some(close_start + gt + 1)
+}
+
+fn extract_html_attr(tag: &str, attr_name: &str) -> Option<String> {
+    let bytes = tag.as_bytes();
+    let len = bytes.len();
+    let mut i = 1usize; // skip '<'
+
+    // Skip tag name
+    while i < len && !bytes[i].is_ascii_whitespace() && bytes[i] != b'>' && bytes[i] != b'/' {
+        i += 1;
+    }
+
+    while i < len {
+        while i < len && (bytes[i].is_ascii_whitespace() || bytes[i] == b'/') {
+            i += 1;
+        }
+        if i >= len || bytes[i] == b'>' {
+            break;
+        }
+
+        let name_start = i;
+        while i < len
+            && !bytes[i].is_ascii_whitespace()
+            && bytes[i] != b'='
+            && bytes[i] != b'>'
+            && bytes[i] != b'/'
+        {
+            i += 1;
+        }
+        let name = &tag[name_start..i];
+
+        while i < len && bytes[i].is_ascii_whitespace() {
+            i += 1;
+        }
+
+        let value = if i < len && bytes[i] == b'=' {
+            i += 1;
+            while i < len && bytes[i].is_ascii_whitespace() {
+                i += 1;
+            }
+            if i < len && (bytes[i] == b'"' || bytes[i] == b'\'') {
+                let quote = bytes[i];
+                i += 1;
+                let val_start = i;
+                while i < len && bytes[i] != quote {
+                    i += 1;
+                }
+                let val = &tag[val_start..i];
+                if i < len {
+                    i += 1;
+                }
+                val
+            } else {
+                let val_start = i;
+                while i < len && !bytes[i].is_ascii_whitespace() && bytes[i] != b'>' {
+                    i += 1;
+                }
+                &tag[val_start..i]
+            }
+        } else {
+            ""
+        };
+
+        if name.eq_ignore_ascii_case(attr_name) {
+            let decoded = decode_html_entities(value.trim());
+            if !decoded.is_empty() {
+                return Some(decoded);
+            }
+        }
+    }
+
+    None
+}
+
+fn normalize_media_url(raw: &str) -> Option<String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty()
+        || trimmed.starts_with("data:")
+        || trimmed.starts_with("javascript:")
+        || trimmed.starts_with('#')
+    {
+        return None;
+    }
+    if trimmed.starts_with("//") {
+        Some(format!("https:{trimmed}"))
+    } else if trimmed.starts_with("http://") || trimmed.starts_with("https://") {
+        Some(trimmed.to_string())
+    } else {
+        None
+    }
+}
+
+fn unwrap_zhihu_link(raw: &str) -> Option<String> {
+    let normalized = normalize_media_url(raw)?;
+    if let Ok(parsed) = Url::parse(&normalized)
+        && parsed.host_str() == Some("link.zhihu.com")
+    {
+        for (k, v) in parsed.query_pairs() {
+            if k == "target"
+                && let Some(target) = normalize_media_url(&v)
+            {
+                return Some(target);
+            }
+        }
+    }
+    Some(normalized)
+}
+
+fn parse_dim_attr(tag: &str, primary: &str, fallback: &str) -> Option<u32> {
+    extract_html_attr(tag, primary)
+        .or_else(|| extract_html_attr(tag, fallback))
+        .and_then(|s| s.trim_end_matches("px").parse::<u32>().ok())
+        .filter(|&n| n > 0)
+}
+
+fn parse_img_tag(raw_tag: &str, caption: Option<String>) -> Option<MediaImage> {
+    let url = extract_html_attr(raw_tag, "data-original")
+        .and_then(|u| normalize_media_url(&u))
+        .or_else(|| {
+            extract_html_attr(raw_tag, "data-actualsrc").and_then(|u| normalize_media_url(&u))
+        })
+        .or_else(|| {
+            extract_html_attr(raw_tag, "data-default-watermark-src")
+                .and_then(|u| normalize_media_url(&u))
+        })
+        .or_else(|| extract_html_attr(raw_tag, "src").and_then(|u| normalize_media_url(&u)))?;
+
+    let width = parse_dim_attr(raw_tag, "data-rawwidth", "width");
+    let height = parse_dim_attr(raw_tag, "data-rawheight", "height");
+    if width.is_some_and(|w| w <= 4) || height.is_some_and(|h| h <= 4) {
+        return None;
+    }
+
+    let caption = caption
+        .or_else(|| extract_html_attr(raw_tag, "alt"))
+        .map(|c| c.trim().to_string())
+        .filter(|c| !c.is_empty() && !c.eq_ignore_ascii_case("image"));
+
+    Some(MediaImage {
+        url: url.into(),
+        caption: caption.map(SharedString::from),
+        width,
+        height,
+    })
+}
+
+fn parse_figure_image(inner_html: &str) -> Option<MediaImage> {
+    let caption = extract_inner_tag_text(inner_html, "figcaption");
+
+    // Prefer <img> outside <noscript> first (it carries data-original / data-actualsrc),
+    // then fall back to an <img> inside <noscript> if needed.
+    let mut primary_img: Option<MediaImage> = None;
+    let mut fallback_img: Option<MediaImage> = None;
+    let mut in_noscript = false;
+    let mut cursor = 0usize;
+
+    while cursor < inner_html.len() {
+        let rest = &inner_html[cursor..];
+        let Some(lt_rel) = rest.find('<') else {
+            break;
+        };
+        let tag_start = cursor + lt_rel;
+        let after_lt = &inner_html[tag_start..];
+        let Some(gt_rel) = find_tag_end(after_lt) else {
+            break;
+        };
+        let tag_end = tag_start + gt_rel + 1;
+        let raw_tag = &inner_html[tag_start..tag_end];
+        let tag_name = parse_tag_name(raw_tag);
+
+        match tag_name.as_str() {
+            "noscript" => in_noscript = true,
+            "/noscript" => in_noscript = false,
+            "img" => {
+                if let Some(parsed) = parse_img_tag(raw_tag, caption.clone()) {
+                    if in_noscript {
+                        if fallback_img.is_none() {
+                            fallback_img = Some(parsed);
+                        }
+                    } else if primary_img.is_none() {
+                        primary_img = Some(parsed);
+                    }
+                }
+            }
+            _ => {}
+        }
+        cursor = tag_end;
+    }
+
+    primary_img.or(fallback_img)
+}
+
+fn is_zhihu_video_box(raw_tag: &str) -> bool {
+    let has_video_class = extract_html_attr(raw_tag, "class")
+        .map(|cls| cls.split_whitespace().any(|c| c == "video-box"))
+        .unwrap_or(false);
+    has_video_class || extract_html_attr(raw_tag, "data-lens-id").is_some()
+}
+
+fn parse_zhihu_video_box(raw_tag: &str, inner_html: &str) -> Option<MediaVideo> {
+    let mut lens_id = extract_html_attr(raw_tag, "data-lens-id");
+    let raw_href = extract_html_attr(raw_tag, "href").and_then(|h| unwrap_zhihu_link(&h));
+    if lens_id.is_none()
+        && let Some(ref href) = raw_href
+    {
+        lens_id = extract_video_id_from_url(href);
+    }
+
+    let page_url = raw_href
+        .or_else(|| {
+            lens_id
+                .as_ref()
+                .map(|id| format!("{ZHIHU_BASE_URL}/video/{id}"))
+        })?;
+
+    let poster_url = extract_html_attr(raw_tag, "data-poster")
+        .and_then(|u| normalize_media_url(&u))
+        .or_else(|| {
+            parse_figure_image(inner_html).map(|img| img.url.to_string())
+        });
+
+    let title = extract_html_attr(raw_tag, "data-name")
+        .or_else(|| extract_inner_class_text(inner_html, "title"))
+        .filter(|s| !s.trim().is_empty())
+        .unwrap_or_else(|| "Zhihu Video".to_string());
+
+    let width = parse_dim_attr(raw_tag, "data-width", "width");
+    let height = parse_dim_attr(raw_tag, "data-height", "height");
+
+    Some(MediaVideo {
+        title: title.into(),
+        page_url: page_url.into(),
+        play_url: None,
+        lens_id,
+        poster_url: poster_url.map(SharedString::from),
+        width,
+        height,
+    })
+}
+
+fn parse_video_tag(raw_tag: &str, inner_html: &str) -> Option<MediaVideo> {
+    let play_url = extract_html_attr(raw_tag, "src")
+        .and_then(|u| normalize_media_url(&u))
+        .or_else(|| extract_source_src(inner_html));
+    let lens_id = extract_html_attr(raw_tag, "data-lens-id");
+    let page_url = play_url
+        .clone()
+        .or_else(|| {
+            lens_id
+                .as_ref()
+                .map(|id| format!("{ZHIHU_BASE_URL}/video/{id}"))
+        })?;
+    let poster_url = extract_html_attr(raw_tag, "poster").and_then(|u| normalize_media_url(&u));
+    let title = extract_html_attr(raw_tag, "title")
+        .filter(|s| !s.trim().is_empty())
+        .unwrap_or_else(|| "Embedded Video".to_string());
+    let width = parse_dim_attr(raw_tag, "data-width", "width");
+    let height = parse_dim_attr(raw_tag, "data-height", "height");
+
+    Some(MediaVideo {
+        title: title.into(),
+        page_url: page_url.into(),
+        play_url: play_url.map(SharedString::from),
+        lens_id,
+        poster_url: poster_url.map(SharedString::from),
+        width,
+        height,
+    })
+}
+
+fn extract_source_src(inner_html: &str) -> Option<String> {
+    let mut cursor = 0usize;
+    while cursor < inner_html.len() {
+        let rest = &inner_html[cursor..];
+        let lt_rel = rest.find('<')?;
+        let tag_start = cursor + lt_rel;
+        let after_lt = &inner_html[tag_start..];
+        let gt_rel = find_tag_end(after_lt)?;
+        let tag_end = tag_start + gt_rel + 1;
+        let raw_tag = &inner_html[tag_start..tag_end];
+        if parse_tag_name(raw_tag) == "source"
+            && let Some(src) = extract_html_attr(raw_tag, "src").and_then(|u| normalize_media_url(&u))
+        {
+            return Some(src);
+        }
+        cursor = tag_end;
+    }
+    None
+}
+
+fn extract_inner_tag_text(html: &str, tag: &str) -> Option<String> {
+    let lower = html.to_ascii_lowercase();
+    let open = format!("<{}", tag.to_ascii_lowercase());
+    let start_idx = lower.find(&open)?;
+    let gt_rel = find_tag_end(&html[start_idx..])?;
+    let content_start = start_idx + gt_rel + 1;
+    let close_needle = format!("</{}", tag.to_ascii_lowercase());
+    let content_end_rel = lower[content_start..].find(&close_needle)?;
+    let content = &html[content_start..content_start + content_end_rel];
+    let text = html_to_paragraphs(content).join(" ");
+    (!text.is_empty()).then_some(text)
+}
+
+fn extract_inner_class_text(html: &str, class_name: &str) -> Option<String> {
+    let mut cursor = 0usize;
+    while cursor < html.len() {
+        let rest = &html[cursor..];
+        let lt_rel = rest.find('<')?;
+        let tag_start = cursor + lt_rel;
+        let after_lt = &html[tag_start..];
+        let gt_rel = find_tag_end(after_lt)?;
+        let tag_end = tag_start + gt_rel + 1;
+        let raw_tag = &html[tag_start..tag_end];
+        let tag_name = parse_tag_name(raw_tag);
+        if !tag_name.starts_with('/')
+            && extract_html_attr(raw_tag, "class")
+                .map(|c| c.split_whitespace().any(|item| item == class_name))
+                .unwrap_or(false)
+            && let Some(close_end) = find_closing_tag_end(html, tag_end, &tag_name)
+        {
+            let close_needle = format!("</{tag_name}");
+            let slice = &html[tag_end..close_end];
+            let inner = slice
+                .to_ascii_lowercase()
+                .rfind(&close_needle)
+                .map(|pos| &slice[..pos])
+                .unwrap_or(slice);
+            let text = html_to_paragraphs(inner).join(" ");
+            if !text.is_empty() {
+                return Some(text);
+            }
+        }
+        cursor = tag_end;
+    }
+    None
+}
+
+fn extract_video_id_from_url(url: &str) -> Option<String> {
+    let clean = url.split(['?', '#']).next().unwrap_or(url);
+    let segments: Vec<&str> = clean.split('/').collect();
+    for pair in segments.windows(2) {
+        if matches!(pair[0], "video" | "zvideo")
+            && !pair[1].is_empty()
+            && pair[1].chars().all(|ch| ch.is_ascii_digit())
+        {
+            return Some(pair[1].to_string());
+        }
+    }
+    None
+}
+
+fn extract_target_attachment_video(target: &Value, fallback_title: &str) -> Option<MediaVideo> {
+    let video_obj = target
+        .pointer("/attachment/video")
+        .or_else(|| target.get("video"))
+        .or_else(|| target.pointer("/video_info"))?;
+
+    let lens_id = value_id_string(
+        video_obj
+            .get("video_id")
+            .or_else(|| video_obj.get("id"))
+            .or_else(|| video_obj.pointer("/video_info/video_id")),
+    );
+    let play_url = video_obj
+        .pointer("/playlist/hd/play_url")
+        .or_else(|| video_obj.pointer("/playlist/sd/play_url"))
+        .or_else(|| video_obj.pointer("/playlist/ld/play_url"))
+        .or_else(|| video_obj.pointer("/playlist/fhd/play_url"))
+        .or_else(|| video_obj.get("play_url"))
+        .and_then(Value::as_str)
+        .and_then(normalize_media_url);
+
+    let page_url = video_obj
+        .get("url")
+        .and_then(Value::as_str)
+        .and_then(normalize_media_url)
+        .or_else(|| {
+            lens_id
+                .as_ref()
+                .map(|id| format!("{ZHIHU_BASE_URL}/video/{id}"))
+        })
+        .or_else(|| play_url.clone())?;
+
+    let poster_url = video_obj
+        .get("thumbnail")
+        .or_else(|| video_obj.get("cover_url"))
+        .or_else(|| video_obj.pointer("/thumbnail_extra_info/url"))
+        .and_then(Value::as_str)
+        .and_then(normalize_media_url);
+
+    let title = video_obj
+        .get("title")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or(fallback_title);
+
+    let width = video_obj
+        .pointer("/playlist/hd/width")
+        .or_else(|| video_obj.get("width"))
+        .and_then(Value::as_u64)
+        .map(|n| n as u32);
+    let height = video_obj
+        .pointer("/playlist/hd/height")
+        .or_else(|| video_obj.get("height"))
+        .and_then(Value::as_u64)
+        .map(|n| n as u32);
+
+    Some(MediaVideo {
+        title: title.to_string().into(),
+        page_url: page_url.into(),
+        play_url: play_url.map(SharedString::from),
+        lens_id,
+        poster_url: poster_url.map(SharedString::from),
+        width,
+        height,
+    })
 }
 
 pub fn html_to_paragraphs(html: &str) -> Vec<String> {
@@ -897,6 +1912,64 @@ mod tests {
     }
 
     #[test]
+    fn parses_ordered_text_images_and_videos_from_zhihu_html() {
+        let html = r#"
+            <p>开篇段落</p>
+            <figure data-size="normal">
+                <noscript><img src="https://pic1.zhimg.com/v2-abc_b.jpg" data-rawwidth="1200" data-rawheight="800"/></noscript>
+                <img src="data:image/svg+xml;utf8,<svg/>" data-actualsrc="https://pic1.zhimg.com/v2-abc_b.jpg" data-original="https://pic1.zhimg.com/v2-abc_r.jpg" data-rawwidth="1200" data-rawheight="800"/>
+                <figcaption>架构示意图</figcaption>
+            </figure>
+            <p>中间说明</p>
+            <a class="video-box" href="https://link.zhihu.com/?target=https%3A//www.zhihu.com/video/1888999" data-lens-id="1888999" data-name="演示视频" data-poster="https://pic2.zhimg.com/poster.jpg" data-width="1920" data-height="1080">
+                <img class="thumbnail" src="https://pic2.zhimg.com/poster.jpg"/>
+                <span class="content"><span class="title">演示视频</span></span>
+            </a>
+            <video poster="https://pic3.zhimg.com/v.jpg" title="本地演示"><source src="https://vdn.vzuu.com/demo.mp4" type="video/mp4"/></video>
+            <p>结尾总结</p>
+        "#;
+
+        let blocks = html_to_blocks(html);
+        assert_eq!(blocks.len(), 6);
+        assert_eq!(blocks[0], ContentBlock::Paragraph("开篇段落".into()));
+        assert_eq!(
+            blocks[1],
+            ContentBlock::Image(MediaImage {
+                url: "https://pic1.zhimg.com/v2-abc_r.jpg".into(),
+                caption: Some("架构示意图".into()),
+                width: Some(1200),
+                height: Some(800),
+            })
+        );
+        assert_eq!(blocks[2], ContentBlock::Paragraph("中间说明".into()));
+        assert_eq!(
+            blocks[3],
+            ContentBlock::Video(MediaVideo {
+                title: "演示视频".into(),
+                page_url: "https://www.zhihu.com/video/1888999".into(),
+                play_url: None,
+                lens_id: Some("1888999".to_string()),
+                poster_url: Some("https://pic2.zhimg.com/poster.jpg".into()),
+                width: Some(1920),
+                height: Some(1080),
+            })
+        );
+        assert_eq!(
+            blocks[4],
+            ContentBlock::Video(MediaVideo {
+                title: "本地演示".into(),
+                page_url: "https://vdn.vzuu.com/demo.mp4".into(),
+                play_url: Some("https://vdn.vzuu.com/demo.mp4".into()),
+                lens_id: None,
+                poster_url: Some("https://pic3.zhimg.com/v.jpg".into()),
+                width: None,
+                height: None,
+            })
+        );
+        assert_eq!(blocks[5], ContentBlock::Paragraph("结尾总结".into()));
+    }
+
+    #[test]
     fn parses_recommend_feed_payload() {
         let payload = json!({
             "data": [{
@@ -922,6 +1995,9 @@ mod tests {
         let paging = parse_paging(&payload, 1, stories.is_empty());
         assert_eq!(stories.len(), 1);
         assert_eq!(stories[0].question, "测试问题标题？");
+        assert_eq!(stories[0].question_id.as_deref(), Some("1234"));
+        assert_eq!(stories[0].answer_id.as_deref(), Some("9988"));
+        assert_eq!(stories[0].answer_count, 42);
         assert_eq!(stories[0].author, "测试作者");
         assert_eq!(stories[0].upvotes, 321);
         assert_eq!(
@@ -934,6 +2010,112 @@ mod tests {
             paging.next_url.as_deref(),
             Some("https://www.zhihu.com/api/v3/feed/topstory/recommend?page_number=2")
         );
+    }
+
+    #[test]
+    fn extracts_question_and_answer_ids_from_urls() {
+        assert_eq!(
+            extract_ids_from_url("https://www.zhihu.com/question/555123/answer/999888?utm=1"),
+            (Some("555123".to_string()), Some("999888".to_string()))
+        );
+        assert_eq!(
+            extract_ids_from_url("https://www.zhihu.com/question/555123"),
+            (Some("555123".to_string()), None)
+        );
+        assert_eq!(
+            extract_ids_from_url("https://zhuanlan.zhihu.com/p/777888"),
+            (None, None)
+        );
+    }
+
+    #[test]
+    fn parses_question_answers_api_and_ssr_payloads() {
+        let api_payload = json!({
+            "data": [{
+                "target": {
+                    "id": 7001,
+                    "type": "answer",
+                    "voteup_count": 512,
+                    "excerpt": "其他回答摘要",
+                    "content": "<p>其他回答正文</p>",
+                    "author": { "name": "答主A", "headline": "系统工程师" },
+                    "question": {
+                        "id": 4321,
+                        "title": "如何设计桌面阅读器？",
+                        "detail": "<p>想听听大家的架构经验</p>",
+                        "answer_count": 18
+                    }
+                }
+            }],
+            "paging": {
+                "is_end": false,
+                "totals": 18,
+                "next": "https://www.zhihu.com/api/v4/questions/4321/feeds?offset=10"
+            }
+        });
+
+        let mut next_id = 500;
+        let api_res = parse_question_answers_payload(
+            &api_payload,
+            "4321",
+            "fallback",
+            FeedTab::Recommend,
+            1,
+            &mut next_id,
+        );
+        assert_eq!(api_res.answers.len(), 1);
+        assert_eq!(api_res.total_answers, Some(18));
+        assert_eq!(
+            api_res.question_detail.as_deref(),
+            Some("想听听大家的架构经验")
+        );
+        assert_eq!(api_res.answers[0].answer_id.as_deref(), Some("7001"));
+        assert_eq!(api_res.answers[0].question_id.as_deref(), Some("4321"));
+        assert!(!api_res.paging.is_end);
+
+        let ssr_payload = json!({
+            "initialState": {
+                "entities": {
+                    "questions": {
+                        "4321": {
+                            "title": "如何设计桌面阅读器？",
+                            "detail": "<p>问题描述详情</p>",
+                            "answerCount": 25
+                        }
+                    },
+                    "answers": {
+                        "8002": {
+                            "id": 8002,
+                            "type": "answer",
+                            "voteupCount": 88,
+                            "content": "<p>SSR 回答内容</p>",
+                            "author": { "name": "答主B", "headline": "设计师" },
+                            "question": { "id": 4321, "title": "如何设计桌面阅读器？" }
+                        }
+                    }
+                },
+                "question": {
+                    "answers": {
+                        "4321": {
+                            "ids": [8002],
+                            "isEnd": true
+                        }
+                    }
+                }
+            }
+        });
+        let ssr_res = parse_ssr_question_answers(
+            &ssr_payload,
+            "4321",
+            "fallback",
+            FeedTab::Hot,
+            &mut next_id,
+        );
+        assert_eq!(ssr_res.answers.len(), 1);
+        assert_eq!(ssr_res.total_answers, Some(25));
+        assert_eq!(ssr_res.answers[0].author, "答主B");
+        assert_eq!(ssr_res.answers[0].upvotes, 88);
+        assert!(ssr_res.paging.is_end);
     }
 
     #[test]
