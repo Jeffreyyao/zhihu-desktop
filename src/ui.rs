@@ -15,9 +15,10 @@ use crate::auth::{
     AuthSession, clear_session, complete_webview_login, load_session, refresh_session_profile,
     save_session,
 };
-use crate::data::{AnswerSort, ContentBlock, FeedTab, MediaImage, MediaVideo, TopicFilter, ZhihuStory};
+use crate::data::{AnswerSort, ContentBlock, FeedTab, MediaImage, MediaVideo, ZhihuStory};
 use crate::feed::{
-    FeedPagination, TabPageState, fetch_more_for_tab, fetch_question_answers, fetch_user_feeds,
+    FeedPagination, TabPageState, fetch_full_answer_by_id, fetch_more_for_tab,
+    fetch_question_answers, fetch_user_feeds,
 };
 use crate::icons::{
     ARROW_LEFT_ICON, ARROW_RIGHT_ICON, CHECK_ICON, CHEVRON_DOWN_ICON, DIMMED_ICON,
@@ -42,7 +43,6 @@ const MACOS_TRAFFIC_LIGHT_INSET: f32 = 96.0;
 const TOOLBAR_LEFT_INSET: f32 = 12.0;
 const SIDEBAR_TOGGLE_SEGMENT_WIDTH: f32 = 42.0;
 const FEED_SEGMENT_WIDTH: f32 = 176.0;
-const TOPIC_SEGMENT_WIDTH: f32 = 148.0;
 const SCOPE_SEGMENT_WIDTH: f32 = 136.0;
 const RESIZE_HANDLE_WIDTH: f32 = 5.0;
 const MIN_READER_WIDTH: f32 = 320.0;
@@ -70,7 +70,6 @@ actions!(
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum ToolbarDropdown {
     Feed,
-    Topic,
     Scope,
     Theme,
 }
@@ -178,7 +177,6 @@ pub struct ZhihuDesktopView {
     focus_handle: FocusHandle,
     theme_mode: ThemeMode,
     active_tab: FeedTab,
-    topic_filter: TopicFilter,
     only_saved: bool,
     stories: Vec<ZhihuStory>,
     visible_story_indices: Vec<usize>,
@@ -219,6 +217,8 @@ pub struct ZhihuDesktopView {
     question_view: Option<QuestionViewState>,
     image_cache: HashMap<String, CachedImageState>,
     image_cache_order: VecDeque<String>,
+    full_answer_loading: HashSet<String>,
+    full_answer_attempted: HashSet<String>,
 }
 
 impl ZhihuDesktopView {
@@ -256,7 +256,6 @@ impl ZhihuDesktopView {
             focus_handle,
             theme_mode,
             active_tab: FeedTab::Recommend,
-            topic_filter: TopicFilter::All,
             only_saved: false,
             stories,
             visible_story_indices: Vec::new(),
@@ -297,6 +296,8 @@ impl ZhihuDesktopView {
             question_view: None,
             image_cache: HashMap::new(),
             image_cache_order: VecDeque::new(),
+            full_answer_loading: HashSet::new(),
+            full_answer_attempted: HashSet::new(),
         };
 
         view.rebuild_visible_indices();
@@ -804,7 +805,6 @@ impl ZhihuDesktopView {
                         view.stories = sync_result.stories;
                         view.pagination = sync_result.pagination;
                         view.next_story_id = sync_result.next_story_id;
-                        view.topic_filter = TopicFilter::All;
                         view.only_saved = false;
                         view.rebuild_visible_indices();
                         if view.visible_story_indices.is_empty()
@@ -905,7 +905,6 @@ impl ZhihuDesktopView {
         self.next_story_id = 1;
         self.pagination = FeedPagination::default();
         self.active_tab = FeedTab::Recommend;
-        self.topic_filter = TopicFilter::All;
         self.only_saved = false;
         self.rebuild_visible_indices();
         self.scroll_feed_to_top();
@@ -920,9 +919,6 @@ impl ZhihuDesktopView {
             .iter()
             .enumerate()
             .filter(|(_, story)| story.tab == self.active_tab)
-            .filter(|(_, story)| {
-                self.topic_filter == TopicFilter::All || story.topic == self.topic_filter
-            })
             .filter(|(_, story)| !self.only_saved || story.saved)
             .map(|(idx, _)| idx)
             .collect();
@@ -972,18 +968,6 @@ impl ZhihuDesktopView {
         self.close_dropdown(cx);
     }
 
-    fn set_topic(&mut self, topic: TopicFilter, cx: &mut Context<Self>) {
-        self.question_view = None;
-        if self.topic_filter != topic {
-            self.topic_filter = topic;
-            self.rebuild_visible_indices();
-            self.scroll_feed_to_top();
-            self.ensure_valid_selection();
-            self.status_message = format!("Topic filter: {}", topic.label()).into();
-        }
-        self.close_dropdown(cx);
-    }
-
     fn set_only_saved(&mut self, only_saved: bool, cx: &mut Context<Self>) {
         self.question_view = None;
         if self.only_saved != only_saved {
@@ -1001,7 +985,6 @@ impl ZhihuDesktopView {
     }
 
     fn reset_filters(&mut self, cx: &mut Context<Self>) {
-        self.topic_filter = TopicFilter::All;
         self.only_saved = false;
         self.rebuild_visible_indices();
         self.scroll_feed_to_top();
@@ -1224,12 +1207,14 @@ impl ZhihuDesktopView {
                     .find(|a| a.answer_id.as_deref() == Some(incoming_aid.as_str()))
                 {
                     // Keep the stable local id & saved/upvoted flags, upgrade content if richer.
-                    if answer.paragraphs.len() > existing.paragraphs.len()
+                    if (answer.has_full_content && !existing.has_full_content)
+                        || answer.paragraphs.len() > existing.paragraphs.len()
                         || answer.blocks.len() > existing.blocks.len()
                         || (existing.paragraphs.len() == 1
                             && answer.paragraphs.first().map(|p| p.len()).unwrap_or(0)
                                 > existing.paragraphs[0].len())
                     {
+                        existing.has_full_content = answer.has_full_content;
                         existing.paragraphs = answer.paragraphs;
                         existing.blocks = answer.blocks;
                         existing.stats_label = answer.stats_label;
@@ -1496,6 +1481,111 @@ impl ZhihuDesktopView {
         cx.write_to_clipboard(ClipboardItem::new_string(url.to_string()));
         self.status_message = format!("Copied {url}").into();
         cx.notify();
+    }
+
+    fn queue_full_answer_fetch(
+        &self,
+        answer_id: String,
+        question_id: Option<String>,
+        fallback_title: String,
+        cx: &mut Context<Self>,
+    ) {
+        let weak = cx.entity().downgrade();
+        cx.defer(move |cx| {
+            let _ = weak.update(cx, |view, cx| {
+                view.start_full_answer_fetch(answer_id, question_id, fallback_title, cx);
+            });
+        });
+    }
+
+    fn start_full_answer_fetch(
+        &mut self,
+        answer_id: String,
+        question_id: Option<String>,
+        fallback_title: String,
+        cx: &mut Context<Self>,
+    ) {
+        if self.full_answer_loading.contains(&answer_id)
+            || self.full_answer_attempted.contains(&answer_id)
+        {
+            return;
+        }
+        self.full_answer_loading.insert(answer_id.clone());
+        self.full_answer_attempted.insert(answer_id.clone());
+        let session = self.session.clone();
+        let req_aid = answer_id.clone();
+        let req_qid = question_id.clone();
+
+        cx.spawn(async move |this, cx| {
+            let result = cx
+                .background_executor()
+                .spawn(async move {
+                    fetch_full_answer_by_id(
+                        session.as_ref(),
+                        &req_aid,
+                        req_qid.as_deref(),
+                        &fallback_title,
+                    )
+                })
+                .await;
+
+            let _ = this.update(cx, |view, cx| {
+                view.full_answer_loading.remove(&answer_id);
+                if let Ok(full) = result {
+                    if let Some(qv) = view.question_view.as_mut() {
+                        if qv.question_detail.is_none()
+                            && let Some(detail) = full.question_detail.clone()
+                        {
+                            qv.question_detail = Some(detail.into());
+                        }
+                        if let Some(ans) = qv
+                            .answers
+                            .iter_mut()
+                            .find(|a| a.answer_id.as_deref() == Some(answer_id.as_str()))
+                        {
+                            ans.has_full_content = true;
+                            if let Some(first_para) = full.paragraphs.first()
+                                && (ans.excerpt.is_empty()
+                                    || ans.excerpt.as_ref() == "Click to read full answer"
+                                    || ans.excerpt.contains("Open this item on Zhihu"))
+                            {
+                                ans.excerpt = first_para.clone();
+                            }
+                            ans.blocks = full.blocks.clone();
+                            ans.paragraphs = full.paragraphs.clone();
+                            ans.stats_label = full.stats_label.clone();
+                            if let Some(votes) = full.upvotes {
+                                ans.upvotes = votes;
+                                ans.refresh_upvote_labels();
+                            }
+                        }
+                    }
+                    if let Some(story) = view
+                        .stories
+                        .iter_mut()
+                        .find(|s| s.answer_id.as_deref() == Some(answer_id.as_str()))
+                    {
+                        story.has_full_content = true;
+                        if let Some(first_para) = full.paragraphs.first()
+                            && (story.excerpt.is_empty()
+                                || story.excerpt.as_ref() == "Click to read full answer"
+                                || story.excerpt.contains("Open this item on Zhihu"))
+                        {
+                            story.excerpt = first_para.clone();
+                        }
+                        story.blocks = full.blocks;
+                        story.paragraphs = full.paragraphs;
+                        story.stats_label = full.stats_label;
+                        if let Some(votes) = full.upvotes {
+                            story.upvotes = votes;
+                            story.refresh_upvote_labels();
+                        }
+                    }
+                }
+                cx.notify();
+            });
+        })
+        .detach();
     }
 
     fn queue_image_fetch(&self, url: String, cx: &mut Context<Self>) {
@@ -1969,7 +2059,6 @@ impl ZhihuDesktopView {
         let left_inset = Self::toolbar_left_inset(window);
 
         let active_tab = self.active_tab;
-        let topic_filter = self.topic_filter;
         let only_saved = self.only_saved;
         let sidebar_visible = self.sidebar.visible;
         let syncing = self.syncing_feed;
@@ -2095,59 +2184,6 @@ impl ZhihuDesktopView {
                                         active_tab.label(),
                                         active_tab.zh_label()
                                     )),
-                            ),
-                    )
-                    .child(
-                        svg()
-                            .path(CHEVRON_DOWN_ICON)
-                            .size(px(13.0))
-                            .flex_none()
-                            .text_color(theme.toolbar_muted),
-                    ),
-            )
-            // Topic Filter dropdown trigger
-            .child(
-                div()
-                    .id("toolbar-topic-segment")
-                    .flex()
-                    .items_center()
-                    .justify_between()
-                    .w(px(TOPIC_SEGMENT_WIDTH))
-                    .h_full()
-                    .px_3()
-                    .border_r_1()
-                    .border_color(theme.toolbar_divider)
-                    .bg(if active_dropdown == Some(ToolbarDropdown::Topic) {
-                        theme.toolbar_hover
-                    } else {
-                        theme.toolbar_bg
-                    })
-                    .cursor_pointer()
-                    .hover(move |style| style.bg(theme.toolbar_hover))
-                    .on_mouse_down(
-                        MouseButton::Left,
-                        cx.listener(|this, _, _, cx| {
-                            cx.stop_propagation();
-                            this.toggle_dropdown(ToolbarDropdown::Topic, cx);
-                        }),
-                    )
-                    .child(
-                        div()
-                            .flex()
-                            .flex_col()
-                            .min_w_0()
-                            .child(
-                                div()
-                                    .text_xs()
-                                    .text_color(theme.toolbar_muted)
-                                    .child("Topic Filter"),
-                            )
-                            .child(
-                                div()
-                                    .text_sm()
-                                    .font_weight(FontWeight::SEMIBOLD)
-                                    .truncate()
-                                    .child(topic_filter.label()),
                             ),
                     )
                     .child(
@@ -2340,18 +2376,8 @@ impl ZhihuDesktopView {
         let left_inset = Self::toolbar_left_inset(window);
         let (menu_left, menu_right, menu_width) = match dropdown {
             ToolbarDropdown::Feed => (Some(left_inset + SIDEBAR_TOGGLE_SEGMENT_WIDTH), None, 212.0),
-            ToolbarDropdown::Topic => (
-                Some(left_inset + SIDEBAR_TOGGLE_SEGMENT_WIDTH + FEED_SEGMENT_WIDTH),
-                None,
-                190.0,
-            ),
             ToolbarDropdown::Scope => (
-                Some(
-                    left_inset
-                        + SIDEBAR_TOGGLE_SEGMENT_WIDTH
-                        + FEED_SEGMENT_WIDTH
-                        + TOPIC_SEGMENT_WIDTH,
-                ),
+                Some(left_inset + SIDEBAR_TOGGLE_SEGMENT_WIDTH + FEED_SEGMENT_WIDTH),
                 None,
                 186.0,
             ),
@@ -2437,63 +2463,6 @@ impl ZhihuDesktopView {
                                     theme.text_muted
                                 })
                                 .child(count.to_string()),
-                        )
-                }))
-                .into_any_element(),
-            ToolbarDropdown::Topic => div()
-                .flex()
-                .flex_col()
-                .py_1()
-                .children(TopicFilter::ALL.into_iter().map(|topic| {
-                    let selected = self.topic_filter == topic;
-                    div()
-                        .id(("dropdown-topic-item", topic as usize))
-                        .flex()
-                        .items_center()
-                        .gap_2()
-                        .px_3()
-                        .py_2()
-                        .cursor_pointer()
-                        .bg(if selected {
-                            theme.selected_bg
-                        } else {
-                            theme.bg
-                        })
-                        .hover(move |style| {
-                            if selected {
-                                style
-                            } else {
-                                style.bg(theme.hover_bg)
-                            }
-                        })
-                        .on_click(cx.listener(move |this, _, _, cx| {
-                            this.set_topic(topic, cx);
-                        }))
-                        .child(
-                            div()
-                                .w(px(14.0))
-                                .flex()
-                                .items_center()
-                                .justify_center()
-                                .when(selected, |slot| {
-                                    slot.child(
-                                        svg()
-                                            .path(CHECK_ICON)
-                                            .size(px(12.0))
-                                            .text_color(theme.accent_text),
-                                    )
-                                }),
-                        )
-                        .child(
-                            div()
-                                .text_xs()
-                                .font_weight(if selected {
-                                    FontWeight::SEMIBOLD
-                                } else {
-                                    FontWeight::MEDIUM
-                                })
-                                .text_color(theme.text_primary)
-                                .child(topic.label()),
                         )
                 }))
                 .into_any_element(),
@@ -3304,7 +3273,7 @@ impl ZhihuDesktopView {
             return self.render_question_sidebar(theme, cx).into_any_element();
         }
 
-        let has_active_filter = self.topic_filter != TopicFilter::All || self.only_saved;
+        let has_active_filter = self.only_saved;
         let visible_count = self.visible_story_indices.len();
         let sidebar_width = self.effective_sidebar_width();
         let total_rows = visible_count + 1;
@@ -3364,9 +3333,7 @@ impl ZhihuDesktopView {
                             .flex_none()
                             .text_xs()
                             .text_color(theme.text_muted)
-                            .when(!has_active_filter, |right| {
-                                right.child(self.topic_filter.label())
-                            })
+                            .when(!has_active_filter, |right| right.child("All Stories"))
                             .when(has_active_filter, |right| {
                                 right.child(
                                     div()
@@ -4059,6 +4026,21 @@ impl ZhihuDesktopView {
         let story_id = story.id;
         let answer_count = story.answer_count;
         let is_hot_question_only = story.answer_id.is_none();
+        let is_hydrating_full_answer = if let Some(ref aid) = story.answer_id {
+            if !story.has_full_content && !self.full_answer_attempted.contains(aid) {
+                self.queue_full_answer_fetch(
+                    aid.clone(),
+                    story.question_id.clone(),
+                    story.question.to_string(),
+                    cx,
+                );
+                true
+            } else {
+                self.full_answer_loading.contains(aid)
+            }
+        } else {
+            false
+        };
         let question = story.question.clone();
         let tags = story.tags.clone();
         let stats_label = story.stats_label.clone();
@@ -4600,6 +4582,44 @@ impl ZhihuDesktopView {
                                         },
                                     )),
                             )
+                            .when(is_hydrating_full_answer, |body| {
+                                body.child(
+                                    div()
+                                        .flex()
+                                        .items_center()
+                                        .gap_2()
+                                        .px_3()
+                                        .py_2()
+                                        .rounded_sm()
+                                        .bg(theme.subtle_bg)
+                                        .border_1()
+                                        .border_color(theme.border_muted)
+                                        .child(
+                                            svg()
+                                                .path(SPINNER_ICON)
+                                                .size(px(13.0))
+                                                .text_color(theme.accent_text)
+                                                .with_animation(
+                                                    "hydrate-full-answer-spinner",
+                                                    Animation::new(Duration::from_millis(850))
+                                                        .repeat(),
+                                                    |el, delta| {
+                                                        el.with_transformation(
+                                                            Transformation::rotate(percentage(
+                                                                delta,
+                                                            )),
+                                                        )
+                                                    },
+                                                ),
+                                        )
+                                        .child(
+                                            div()
+                                                .text_xs()
+                                                .text_color(theme.text_muted)
+                                                .child("Loading full answer content..."),
+                                        ),
+                                )
+                            })
                             .when_some(callout, |body, note| {
                                 body.child(
                                     div()

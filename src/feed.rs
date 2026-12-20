@@ -9,7 +9,7 @@ use reqwest::header::{ACCEPT, ACCEPT_LANGUAGE, HeaderMap, HeaderValue, ORIGIN, R
 use serde_json::Value;
 
 use crate::auth::AuthSession;
-use crate::data::{AnswerSort, ContentBlock, FeedTab, MediaImage, MediaVideo, TopicFilter, ZhihuStory};
+use crate::data::{AnswerSort, ContentBlock, FeedTab, MediaImage, MediaVideo, ZhihuStory};
 
 const ZHIHU_BASE_URL: &str = "https://www.zhihu.com";
 const RECOMMEND_API_URL: &str =
@@ -259,6 +259,110 @@ pub fn fetch_more_for_tab(
     }
 }
 
+#[derive(Debug, Clone)]
+pub struct FullAnswerContent {
+    pub blocks: Vec<ContentBlock>,
+    pub paragraphs: Vec<SharedString>,
+    pub stats_label: SharedString,
+    pub upvotes: Option<u32>,
+    pub question_detail: Option<String>,
+}
+
+pub fn fetch_full_answer_by_id(
+    session: Option<&AuthSession>,
+    answer_id: &str,
+    question_id: Option<&str>,
+    fallback_title: &str,
+) -> Result<FullAnswerContent, String> {
+    let client = build_feed_client(session)?;
+    let referer = match question_id {
+        Some(qid) => format!("{ZHIHU_BASE_URL}/question/{qid}/answer/{answer_id}"),
+        None => format!("{ZHIHU_BASE_URL}/answer/{answer_id}"),
+    };
+
+    let api_url = format!(
+        "{ZHIHU_BASE_URL}/api/v4/answers/{answer_id}?include=content,editable_content,attachment,voteup_count,comment_count,created_time,updated_time,question.title,question.detail,question.answer_count,author.headline"
+    );
+    if let Ok(json) = fetch_json_api_with_referer(&client, &api_url, &referer)
+        && let Some(parsed) = parse_full_answer_value(&json, fallback_title)
+    {
+        return Ok(parsed);
+    }
+
+    if let Ok(ssr) = fetch_ssr_initial_data(&client, &referer)
+        && let Some(answer_val) =
+            ssr.pointer(&format!("/initialState/entities/answers/{answer_id}"))
+        && let Some(parsed) = parse_full_answer_value(answer_val, fallback_title)
+    {
+        return Ok(parsed);
+    }
+
+    Err(format!("Unable to load full content for answer {answer_id}"))
+}
+
+fn parse_full_answer_value(target: &Value, fallback_title: &str) -> Option<FullAnswerContent> {
+    let content_html = target
+        .get("content")
+        .and_then(Value::as_str)
+        .filter(|s| !s.trim().is_empty())
+        .or_else(|| {
+            target
+                .get("editable_content")
+                .and_then(Value::as_str)
+                .filter(|s| !s.trim().is_empty())
+        })?;
+
+    let mut blocks = html_to_blocks(content_html);
+    if let Some(attachment_video) = extract_target_attachment_video(target, fallback_title) {
+        let already_present = blocks.iter().any(|b| match b {
+            ContentBlock::Video(v) => {
+                (attachment_video.lens_id.is_some() && v.lens_id == attachment_video.lens_id)
+                    || v.page_url == attachment_video.page_url
+            }
+            _ => false,
+        });
+        if !already_present {
+            blocks.insert(0, ContentBlock::Video(attachment_video));
+        }
+    }
+    if blocks.is_empty() {
+        return None;
+    }
+
+    let paragraphs: Vec<SharedString> = blocks
+        .iter()
+        .filter_map(|b| match b {
+            ContentBlock::Paragraph(p) => Some(p.clone()),
+            _ => None,
+        })
+        .collect();
+    let char_count: usize = paragraphs.iter().map(|p| p.chars().count()).sum();
+    let read_minutes = ((char_count / 350).max(1)).min(30) as u8;
+    let question_obj = target.get("question");
+    let answer_count = question_obj
+        .and_then(|q| q.get("answer_count").or_else(|| q.get("answerCount")))
+        .and_then(Value::as_u64)
+        .unwrap_or(0) as u32;
+    let upvotes = target
+        .get("voteup_count")
+        .or_else(|| target.get("voteupCount"))
+        .and_then(Value::as_u64)
+        .map(|n| n as u32);
+    let question_detail = question_obj
+        .and_then(|q| q.get("detail"))
+        .and_then(Value::as_str)
+        .map(|html| html_to_paragraphs(html).join("\n"))
+        .filter(|s| !s.trim().is_empty());
+
+    Some(FullAnswerContent {
+        blocks,
+        paragraphs,
+        stats_label: ZhihuStory::format_stats(answer_count, read_minutes),
+        upvotes,
+        question_detail,
+    })
+}
+
 pub fn fetch_question_answers(
     session: Option<&AuthSession>,
     question_id: &str,
@@ -300,31 +404,12 @@ pub fn fetch_question_answers(
     }
 
     let order = sort.api_order();
-    let feeds_url = format!(
-        "{ZHIHU_BASE_URL}/api/v4/questions/{question_id}/feeds?include=data[*].is_normal,comment_count,content,voteup_count,created_time,updated_time,question,excerpt;data[*].author.headline,follower_count&limit=10&offset=0&order={order}&platform=desktop"
-    );
     let mut errors = Vec::new();
+    let mut partial_fallback: Option<QuestionAnswersResult> = None;
 
-    match fetch_json_api_with_referer(&client, &feeds_url, &referer) {
-        Ok(json) => {
-            let result = parse_question_answers_payload(
-                &json,
-                question_id,
-                fallback_title,
-                source_tab,
-                1,
-                &mut next_id,
-            );
-            if !result.answers.is_empty() {
-                return Ok(result);
-            }
-            errors.push("feeds API returned no answers".to_string());
-        }
-        Err(err) => errors.push(format!("feeds API: {err}")),
-    }
-
+    // 1. Direct answers API returns full HTML `content` on each data[*] item.
     let answers_url = format!(
-        "{ZHIHU_BASE_URL}/api/v4/questions/{question_id}/answers?include=data[*].is_normal,comment_count,content,voteup_count,created_time,updated_time,question,excerpt;data[*].author.headline&limit=10&offset=0&sort_by={order}&platform=desktop"
+        "{ZHIHU_BASE_URL}/api/v4/questions/{question_id}/answers?include=data[*].is_normal,comment_count,content,editable_content,attachment,voteup_count,created_time,updated_time,question,excerpt;data[*].author.headline&limit=10&offset=0&sort_by={order}&platform=desktop"
     );
     match fetch_json_api_with_referer(&client, &answers_url, &referer) {
         Ok(json) => {
@@ -336,14 +421,45 @@ pub fn fetch_question_answers(
                 1,
                 &mut next_id,
             );
-            if !result.answers.is_empty() {
+            if result.answers.iter().any(|a| a.has_full_content) {
                 return Ok(result);
             }
-            errors.push("answers API returned no answers".to_string());
+            if !result.answers.is_empty() && partial_fallback.is_none() {
+                partial_fallback = Some(result);
+            } else {
+                errors.push("answers API returned no answers".to_string());
+            }
         }
         Err(err) => errors.push(format!("answers API: {err}")),
     }
 
+    // 2. Feeds API uses `data[*].<field>` (Zhihu maps fields onto each item's `target`).
+    let feeds_url = format!(
+        "{ZHIHU_BASE_URL}/api/v4/questions/{question_id}/feeds?include=data[*].is_normal,admin_closed_comment,comment_count,content,editable_content,attachment,voteup_count,created_time,updated_time,question,excerpt;data[*].author.headline,follower_count&limit=10&offset=0&order={order}&platform=desktop"
+    );
+    match fetch_json_api_with_referer(&client, &feeds_url, &referer) {
+        Ok(json) => {
+            let result = parse_question_answers_payload(
+                &json,
+                question_id,
+                fallback_title,
+                source_tab,
+                1,
+                &mut next_id,
+            );
+            if result.answers.iter().any(|a| a.has_full_content) {
+                return Ok(result);
+            }
+            if !result.answers.is_empty() && partial_fallback.is_none() {
+                partial_fallback = Some(result);
+            } else {
+                errors.push("feeds API returned no answers".to_string());
+            }
+        }
+        Err(err) => errors.push(format!("feeds API: {err}")),
+    }
+
+    // 3. SSR question page fallback (`js-initialData`).
     match fetch_ssr_initial_data(&client, &referer) {
         Ok(ssr) => {
             let result = parse_ssr_question_answers(
@@ -353,12 +469,20 @@ pub fn fetch_question_answers(
                 source_tab,
                 &mut next_id,
             );
-            if !result.answers.is_empty() {
+            if result.answers.iter().any(|a| a.has_full_content) {
                 return Ok(result);
             }
-            errors.push("question page returned no answers".to_string());
+            if !result.answers.is_empty() && partial_fallback.is_none() {
+                partial_fallback = Some(result);
+            } else {
+                errors.push("question page returned no answers".to_string());
+            }
         }
         Err(err) => errors.push(format!("SSR page: {err}")),
+    }
+
+    if let Some(partial) = partial_fallback {
+        return Ok(partial);
     }
 
     Err(format!(
@@ -871,7 +995,6 @@ fn parse_ssr_hot_list(ssr: &Value, next_id: &mut usize) -> Vec<ZhihuStory> {
         }
 
         let (question_id, answer_id) = extract_ids_from_url(&url);
-        let topic = TopicFilter::classify_text(title);
         let hot_rank = u8::try_from(idx + 1).ok();
         let hot_rank_label = hot_rank.map(|r| SharedString::from(format!("#{r}")));
         let hot_metric_shared = metric.clone().map(SharedString::from);
@@ -881,7 +1004,6 @@ fn parse_ssr_hot_list(ssr: &Value, next_id: &mut usize) -> Vec<ZhihuStory> {
         stories.push(ZhihuStory {
             id,
             tab: FeedTab::Hot,
-            topic,
             question_id,
             answer_id,
             answer_count: 0,
@@ -905,6 +1027,7 @@ fn parse_ssr_hot_list(ssr: &Value, next_id: &mut usize) -> Vec<ZhihuStory> {
             stats_label: ZhihuStory::format_stats(0, 2),
             published_at: "热榜".into(),
             url: url.into(),
+            has_full_content: false,
             paragraphs,
             blocks,
             callout: None,
@@ -981,7 +1104,18 @@ fn parse_target_story(
         .unwrap_or("");
     let excerpt_clean = html_to_paragraphs(raw_excerpt).join(" ");
 
-    let content_html = target.get("content").and_then(Value::as_str).unwrap_or("");
+    let content_html = target
+        .get("content")
+        .and_then(Value::as_str)
+        .filter(|s| !s.trim().is_empty())
+        .or_else(|| {
+            target
+                .get("editable_content")
+                .and_then(Value::as_str)
+                .filter(|s| !s.trim().is_empty())
+        })
+        .unwrap_or("");
+    let has_full_content = !content_html.trim().is_empty();
     let mut blocks = html_to_blocks(content_html);
     if let Some(attachment_video) = extract_target_attachment_video(target, title) {
         let already_present = blocks.iter().any(|b| match b {
@@ -1114,16 +1248,19 @@ fn parse_target_story(
         tags.push("热榜".into());
     }
 
-    let topic = TopicFilter::classify_text(&format!("{title} {excerpt_clean}"));
     let id = *next_id;
     *next_id += 1;
 
     let excerpt = if !excerpt_clean.is_empty() {
         excerpt_clean
-    } else if let Some(first) = paragraphs.first() {
+    } else if has_full_content
+        && let Some(first) = paragraphs.first()
+    {
         first.clone()
+    } else if let Some(metric) = &hot_metric {
+        metric.clone()
     } else {
-        hot_metric.clone().unwrap_or_default()
+        "Click to read full answer".to_string()
     };
 
     let upvote_label = ZhihuStory::format_count(upvotes);
@@ -1136,7 +1273,6 @@ fn parse_target_story(
     Some(ZhihuStory {
         id,
         tab,
-        topic,
         question_id,
         answer_id,
         answer_count,
@@ -1156,6 +1292,7 @@ fn parse_target_story(
         stats_label: ZhihuStory::format_stats(answer_count, read_minutes),
         published_at: published_at.into(),
         url: url.into(),
+        has_full_content,
         paragraphs: paragraphs.into_iter().map(SharedString::from).collect(),
         blocks,
         callout: None,

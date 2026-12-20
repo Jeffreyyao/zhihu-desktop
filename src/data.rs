@@ -28,75 +28,6 @@ impl FeedTab {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum TopicFilter {
-    All,
-    Engineering,
-    Design,
-    Science,
-    Product,
-}
-
-impl TopicFilter {
-    pub const ALL: [Self; 5] = [
-        Self::All,
-        Self::Engineering,
-        Self::Design,
-        Self::Science,
-        Self::Product,
-    ];
-
-    pub fn label(self) -> &'static str {
-        match self {
-            Self::All => "All Topics",
-            Self::Engineering => "Engineering",
-            Self::Design => "Design",
-            Self::Science => "Science",
-            Self::Product => "Product",
-        }
-    }
-
-    pub fn classify_text(text: &str) -> Self {
-        let lower = text.to_ascii_lowercase();
-        if lower.contains("rust")
-            || lower.contains("code")
-            || lower.contains("ai")
-            || lower.contains("llm")
-            || lower.contains("gpu")
-            || lower.contains("程序")
-            || lower.contains("开发")
-            || lower.contains("算法")
-            || lower.contains("代码")
-            || lower.contains("工程")
-            || lower.contains("芯片")
-            || lower.contains("架构")
-        {
-            Self::Engineering
-        } else if lower.contains("design")
-            || lower.contains("ui")
-            || lower.contains("ux")
-            || lower.contains("设计")
-            || lower.contains("排版")
-            || lower.contains("界面")
-            || lower.contains("审美")
-        {
-            Self::Design
-        } else if lower.contains("science")
-            || lower.contains("物理")
-            || lower.contains("数学")
-            || lower.contains("科学")
-            || lower.contains("医学")
-            || lower.contains("生物")
-            || lower.contains("宇宙")
-            || lower.contains("研究")
-        {
-            Self::Science
-        } else {
-            Self::Product
-        }
-    }
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum AnswerSort {
     Default,
     Updated,
@@ -157,7 +88,6 @@ pub struct Comment {
 pub struct ZhihuStory {
     pub id: usize,
     pub tab: FeedTab,
-    pub topic: TopicFilter,
     pub question_id: Option<String>,
     pub answer_id: Option<String>,
     pub answer_count: u32,
@@ -177,6 +107,7 @@ pub struct ZhihuStory {
     pub stats_label: SharedString,
     pub published_at: SharedString,
     pub url: SharedString,
+    pub has_full_content: bool,
     pub paragraphs: Vec<SharedString>,
     pub blocks: Vec<ContentBlock>,
     pub callout: Option<SharedString>,
