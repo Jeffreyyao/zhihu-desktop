@@ -4,11 +4,11 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use gpui::{
-    Animation, AnimationExt as _, ClipboardItem, Context, FocusHandle, FontWeight, Image,
-    IntoElement, MouseButton, MouseDownEvent, MouseMoveEvent, ObjectFit, Render, ScrollHandle,
-    ScrollStrategy, SharedString, Task, Transformation, UniformListScrollHandle, Window, actions,
-    div, ease_out_quint, hsla, img, percentage, point, prelude::*, pulsating_between, px, relative,
-    rgb, svg, uniform_list,
+    Animation, AnimationExt as _, AnyElement, ClipboardItem, Context, FocusHandle, FontWeight,
+    Image, IntoElement, MouseButton, MouseDownEvent, MouseMoveEvent, ObjectFit, Render,
+    ScrollHandle, ScrollStrategy, SharedString, Task, Transformation, UniformListScrollHandle,
+    Window, actions, div, ease_out_quint, hsla, img, percentage, point, prelude::*,
+    pulsating_between, px, relative, rgb, svg, uniform_list,
 };
 
 use crate::auth::{
@@ -1894,16 +1894,16 @@ impl ZhihuDesktopView {
         .detach();
     }
 
-    fn render_comments_section(
+    fn render_comments_elements(
         &self,
         comment_target: Option<(CommentTargetKind, String)>,
         story_comment_count: u32,
         referer_url: SharedString,
         theme: Theme,
         cx: &mut Context<Self>,
-    ) -> impl IntoElement {
+    ) -> Vec<AnyElement> {
         let Some((kind, target_id)) = comment_target else {
-            return div().into_any_element();
+            return Vec::new();
         };
 
         let cache_key = Self::comment_cache_key(kind, &target_id);
@@ -1929,210 +1929,230 @@ impl ZhihuDesktopView {
         let ref_more = referer_url.to_string();
         let has_more = !state.paging.is_end && state.paging.next_url.is_some();
 
-        div()
-            .flex()
-            .flex_col()
-            .gap_3()
-            .pt_4()
-            .border_t_1()
-            .border_color(theme.border_muted)
-            .child(
-                div()
-                    .flex()
-                    .items_center()
-                    .justify_between()
-                    .gap_2()
-                    .child(
-                        div()
-                            .text_xs()
-                            .font_weight(FontWeight::SEMIBOLD)
-                            .text_color(theme.text_secondary)
-                            .child(format!("Comments ({display_count})")),
-                    )
-                    .child(
-                        div()
-                            .flex()
-                            .items_center()
-                            .gap_2()
-                            .child(
-                                div()
-                                    .flex()
-                                    .items_center()
-                                    .gap_1()
-                                    .children(CommentSort::ALL.into_iter().map(|opt| {
-                                        let active = current_sort == opt;
-                                        let tid = target_id.clone();
-                                        let rurl = referer_url.to_string();
-                                        div()
-                                            .id(("comments-sort-btn", opt as usize))
-                                            .px_2()
-                                            .py(px(1.0))
-                                            .rounded_sm()
-                                            .border_1()
-                                            .border_color(if active {
-                                                theme.accent_border
-                                            } else {
-                                                theme.border
-                                            })
-                                            .bg(if active {
-                                                theme.accent_subtle
-                                            } else {
-                                                theme.bg
-                                            })
-                                            .text_xs()
-                                            .font_weight(if active {
-                                                FontWeight::SEMIBOLD
-                                            } else {
-                                                FontWeight::MEDIUM
-                                            })
-                                            .text_color(if active {
-                                                theme.accent_text
-                                            } else {
-                                                theme.text_muted
-                                            })
-                                            .cursor_pointer()
-                                            .hover(move |style| {
-                                                if active {
-                                                    style
-                                                } else {
-                                                    style.bg(theme.hover_bg)
-                                                }
-                                            })
-                                            .on_click(cx.listener(move |this, _, _, cx| {
-                                                this.fetch_comments_initial(
-                                                    kind,
-                                                    tid.clone(),
-                                                    rurl.clone(),
-                                                    opt,
-                                                    cx,
-                                                );
-                                            }))
-                                            .child(opt.label())
-                                    })),
-                            )
-                            .child(
-                                div()
-                                    .id("comments-refresh-btn")
-                                    .text_xs()
-                                    .text_color(theme.text_muted)
-                                    .cursor_pointer()
-                                    .hover(move |style| style.text_color(theme.text_primary))
-                                    .on_click(cx.listener(move |this, _, _, cx| {
-                                        this.fetch_comments_initial(
-                                            kind,
-                                            tid_refresh.clone(),
-                                            ref_refresh.clone(),
-                                            current_sort,
-                                            cx,
-                                        );
-                                    }))
-                                    .child("Refresh"),
-                            ),
-                    ),
-            )
-            .when(state.loading && state.comments.is_empty(), |section| {
-                section.child(
+        let mut elements: Vec<AnyElement> = Vec::with_capacity(state.comments.len() + 3);
+
+        // Comments header bar
+        elements.push(
+            div()
+                .flex()
+                .flex_none()
+                .items_center()
+                .justify_between()
+                .gap_2()
+                .w_full()
+                .max_w(px(READER_CONTENT_MAX_WIDTH))
+                .pt_4()
+                .border_t_1()
+                .border_color(theme.border_muted)
+                .child(
+                    div()
+                        .text_xs()
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .text_color(theme.text_secondary)
+                        .child(format!("Comments ({display_count})")),
+                )
+                .child(
                     div()
                         .flex()
                         .items_center()
                         .gap_2()
-                        .py_3()
                         .child(
-                            svg()
-                                .path(SPINNER_ICON)
-                                .size(px(14.0))
-                                .text_color(theme.accent_text)
-                                .with_animation(
-                                    "comments-loading-spinner",
-                                    Animation::new(Duration::from_millis(850)).repeat(),
-                                    |el, delta| {
-                                        el.with_transformation(Transformation::rotate(percentage(
-                                            delta,
-                                        )))
-                                    },
-                                ),
+                            div()
+                                .flex()
+                                .items_center()
+                                .gap_1()
+                                .children(CommentSort::ALL.into_iter().map(|opt| {
+                                    let active = current_sort == opt;
+                                    let tid = target_id.clone();
+                                    let rurl = referer_url.to_string();
+                                    div()
+                                        .id(("comments-sort-btn", opt as usize))
+                                        .px_2()
+                                        .py(px(1.0))
+                                        .rounded_sm()
+                                        .border_1()
+                                        .border_color(if active {
+                                            theme.accent_border
+                                        } else {
+                                            theme.border
+                                        })
+                                        .bg(if active {
+                                            theme.accent_subtle
+                                        } else {
+                                            theme.bg
+                                        })
+                                        .text_xs()
+                                        .font_weight(if active {
+                                            FontWeight::SEMIBOLD
+                                        } else {
+                                            FontWeight::MEDIUM
+                                        })
+                                        .text_color(if active {
+                                            theme.accent_text
+                                        } else {
+                                            theme.text_muted
+                                        })
+                                        .cursor_pointer()
+                                        .hover(move |style| {
+                                            if active {
+                                                style
+                                            } else {
+                                                style.bg(theme.hover_bg)
+                                            }
+                                        })
+                                        .on_click(cx.listener(move |this, _, _, cx| {
+                                            this.fetch_comments_initial(
+                                                kind,
+                                                tid.clone(),
+                                                rurl.clone(),
+                                                opt,
+                                                cx,
+                                            );
+                                        }))
+                                        .child(opt.label())
+                                })),
                         )
                         .child(
                             div()
+                                .id("comments-refresh-btn")
                                 .text_xs()
                                 .text_color(theme.text_muted)
-                                .child("Loading comments..."),
-                        ),
-                )
-            })
-            .when_some(state.error.clone(), |section, err| {
-                let tid_err = target_id.clone();
-                let ref_err = referer_url.to_string();
-                section.child(
-                    div()
-                        .flex()
-                        .items_center()
-                        .justify_between()
-                        .gap_3()
-                        .px_3()
-                        .py_2()
-                        .rounded_sm()
-                        .bg(theme.subtle_bg)
-                        .border_1()
-                        .border_color(theme.border_muted)
-                        .child(
-                            div()
-                                .text_xs()
-                                .text_color(theme.text_muted)
-                                .truncate()
-                                .child(err),
-                        )
-                        .child(
-                            div()
-                                .id("comments-retry-btn")
-                                .flex_none()
-                                .px_2()
-                                .py(px(2.0))
-                                .rounded_sm()
-                                .border_1()
-                                .border_color(theme.button_border)
-                                .bg(theme.button_bg)
-                                .text_xs()
-                                .text_color(theme.text_primary)
                                 .cursor_pointer()
-                                .hover(move |style| style.bg(theme.button_hover_bg))
+                                .hover(move |style| style.text_color(theme.text_primary))
                                 .on_click(cx.listener(move |this, _, _, cx| {
                                     this.fetch_comments_initial(
                                         kind,
-                                        tid_err.clone(),
-                                        ref_err.clone(),
+                                        tid_refresh.clone(),
+                                        ref_refresh.clone(),
                                         current_sort,
                                         cx,
                                     );
                                 }))
-                                .child("Retry"),
+                                .child("Refresh"),
                         ),
                 )
-            })
-            .when(
-                !state.loading && state.error.is_none() && state.comments.is_empty(),
-                |section| {
-                    section.child(
+                .into_any_element(),
+        );
+
+        if state.loading && state.comments.is_empty() {
+            elements.push(
+                div()
+                    .flex()
+                    .flex_none()
+                    .items_center()
+                    .gap_2()
+                    .w_full()
+                    .max_w(px(READER_CONTENT_MAX_WIDTH))
+                    .py_2()
+                    .child(
+                        svg()
+                            .path(SPINNER_ICON)
+                            .size(px(14.0))
+                            .text_color(theme.accent_text)
+                            .with_animation(
+                                "comments-loading-spinner",
+                                Animation::new(Duration::from_millis(850)).repeat(),
+                                |el, delta| {
+                                    el.with_transformation(Transformation::rotate(percentage(
+                                        delta,
+                                    )))
+                                },
+                            ),
+                    )
+                    .child(
                         div()
                             .text_xs()
                             .text_color(theme.text_muted)
-                            .child("No comments yet."),
+                            .child("Loading comments..."),
                     )
-                },
-            )
-            .children(state.comments.into_iter().enumerate().map(|(c_idx, comment)| {
-                let root_id = comment.id.clone();
-                let is_loading_children = state.loading_child_ids.contains(&root_id);
-                let remaining_replies = comment
-                    .child_comment_count
-                    .saturating_sub(comment.child_comments.len() as u32);
-                let key_for_replies = cache_key.clone();
-                let ref_for_replies = referer_url.to_string();
+                    .into_any_element(),
+            );
+        }
 
+        if let Some(err) = state.error.clone() {
+            let tid_err = target_id.clone();
+            let ref_err = referer_url.to_string();
+            elements.push(
+                div()
+                    .flex()
+                    .flex_none()
+                    .items_center()
+                    .justify_between()
+                    .gap_3()
+                    .w_full()
+                    .max_w(px(READER_CONTENT_MAX_WIDTH))
+                    .px_3()
+                    .py_2()
+                    .rounded_sm()
+                    .bg(theme.subtle_bg)
+                    .border_1()
+                    .border_color(theme.border_muted)
+                    .child(
+                        div()
+                            .text_xs()
+                            .text_color(theme.text_muted)
+                            .truncate()
+                            .child(err),
+                    )
+                    .child(
+                        div()
+                            .id("comments-retry-btn")
+                            .flex_none()
+                            .px_2()
+                            .py(px(2.0))
+                            .rounded_sm()
+                            .border_1()
+                            .border_color(theme.button_border)
+                            .bg(theme.button_bg)
+                            .text_xs()
+                            .text_color(theme.text_primary)
+                            .cursor_pointer()
+                            .hover(move |style| style.bg(theme.button_hover_bg))
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                this.fetch_comments_initial(
+                                    kind,
+                                    tid_err.clone(),
+                                    ref_err.clone(),
+                                    current_sort,
+                                    cx,
+                                );
+                            }))
+                            .child("Retry"),
+                    )
+                    .into_any_element(),
+            );
+        }
+
+        if !state.loading && state.error.is_none() && state.comments.is_empty() {
+            elements.push(
+                div()
+                    .flex_none()
+                    .w_full()
+                    .max_w(px(READER_CONTENT_MAX_WIDTH))
+                    .text_xs()
+                    .text_color(theme.text_muted)
+                    .child("No comments yet.")
+                    .into_any_element(),
+            );
+        }
+
+        for (c_idx, comment) in state.comments.into_iter().enumerate() {
+            let root_id = comment.id.clone();
+            let is_loading_children = state.loading_child_ids.contains(&root_id);
+            let remaining_replies = comment
+                .child_comment_count
+                .saturating_sub(comment.child_comments.len() as u32);
+            let key_for_replies = cache_key.clone();
+            let ref_for_replies = referer_url.to_string();
+
+            elements.push(
                 div()
                     .flex()
                     .flex_col()
+                    .flex_none()
                     .gap_2()
+                    .w_full()
+                    .max_w(px(READER_CONTENT_MAX_WIDTH))
                     .p_3()
                     .rounded_sm()
                     .bg(theme.subtle_bg)
@@ -2141,6 +2161,7 @@ impl ZhihuDesktopView {
                     .child(
                         div()
                             .flex()
+                            .flex_none()
                             .items_center()
                             .justify_between()
                             .gap_2()
@@ -2205,6 +2226,9 @@ impl ZhihuDesktopView {
                     )
                     .child(
                         div()
+                            .flex_none()
+                            .w_full()
+                            .min_w_0()
                             .text_xs()
                             .line_height(relative(1.65))
                             .text_color(theme.text_primary)
@@ -2217,6 +2241,7 @@ impl ZhihuDesktopView {
                                 div()
                                     .flex()
                                     .flex_col()
+                                    .flex_none()
                                     .gap_2()
                                     .mt_1()
                                     .pl_3()
@@ -2226,10 +2251,12 @@ impl ZhihuDesktopView {
                                         div()
                                             .flex()
                                             .flex_col()
+                                            .flex_none()
                                             .gap(px(2.0))
                                             .child(
                                                 div()
                                                     .flex()
+                                                    .flex_none()
                                                     .items_center()
                                                     .justify_between()
                                                     .gap_2()
@@ -2292,6 +2319,9 @@ impl ZhihuDesktopView {
                                             )
                                             .child(
                                                 div()
+                                                    .flex_none()
+                                                    .w_full()
+                                                    .min_w_0()
                                                     .text_xs()
                                                     .line_height(relative(1.6))
                                                     .text_color(theme.text_secondary)
@@ -2302,6 +2332,7 @@ impl ZhihuDesktopView {
                                         replies_box.child(
                                             div()
                                                 .id(("comment-load-replies-btn", c_idx))
+                                                .flex_none()
                                                 .text_xs()
                                                 .font_weight(FontWeight::MEDIUM)
                                                 .text_color(theme.accent_text)
@@ -2325,44 +2356,52 @@ impl ZhihuDesktopView {
                             )
                         },
                     )
-            }))
-            .when(has_more, |section| {
-                section.child(
-                    div()
-                        .flex()
-                        .justify_center()
-                        .pt_1()
-                        .child(
-                            div()
-                                .id("comments-load-more-btn")
-                                .px_4()
-                                .py_1()
-                                .rounded_sm()
-                                .border_1()
-                                .border_color(theme.button_border)
-                                .bg(theme.button_bg)
-                                .text_xs()
-                                .font_weight(FontWeight::MEDIUM)
-                                .text_color(theme.text_primary)
-                                .cursor_pointer()
-                                .hover(move |style| style.bg(theme.button_hover_bg))
-                                .on_click(cx.listener(move |this, _, _, cx| {
-                                    this.load_more_comments(
-                                        kind,
-                                        tid_more.clone(),
-                                        ref_more.clone(),
-                                        cx,
-                                    );
-                                }))
-                                .child(if state.loading_more {
-                                    "Loading more comments..."
-                                } else {
-                                    "Load more comments"
-                                }),
-                        ),
-                )
-            })
-            .into_any_element()
+                    .into_any_element(),
+            );
+        }
+
+        if has_more {
+            elements.push(
+                div()
+                    .flex()
+                    .flex_none()
+                    .justify_center()
+                    .w_full()
+                    .max_w(px(READER_CONTENT_MAX_WIDTH))
+                    .pt_1()
+                    .child(
+                        div()
+                            .id("comments-load-more-btn")
+                            .px_4()
+                            .py_1()
+                            .rounded_sm()
+                            .border_1()
+                            .border_color(theme.button_border)
+                            .bg(theme.button_bg)
+                            .text_xs()
+                            .font_weight(FontWeight::MEDIUM)
+                            .text_color(theme.text_primary)
+                            .cursor_pointer()
+                            .hover(move |style| style.bg(theme.button_hover_bg))
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                this.load_more_comments(
+                                    kind,
+                                    tid_more.clone(),
+                                    ref_more.clone(),
+                                    cx,
+                                );
+                            }))
+                            .child(if state.loading_more {
+                                "Loading more comments..."
+                            } else {
+                                "Load more comments"
+                            }),
+                    )
+                    .into_any_element(),
+            );
+        }
+
+        elements
     }
 
     fn queue_image_fetch(&self, url: String, cx: &mut Context<Self>) {
@@ -5234,356 +5273,358 @@ impl ZhihuDesktopView {
                 div()
                     .id("article-body-scroll")
                     .track_scroll(&self.reader_scroll_handle)
+                    .flex()
+                    .flex_col()
+                    .items_center()
                     .flex_1()
                     .min_h_0()
                     .w_full()
                     .overflow_y_scroll()
                     .px_6()
-                    .py_5()
+                    .pt_5()
+                    .pb_10()
+                    .gap_4()
+                    .when_some(question_detail, |body, detail| {
+                        body.child(
+                            div()
+                                .flex()
+                                .flex_col()
+                                .flex_none()
+                                .w_full()
+                                .max_w(px(READER_CONTENT_MAX_WIDTH))
+                                .gap_1()
+                                .px_4()
+                                .py_3()
+                                .rounded_sm()
+                                .bg(theme.subtle_bg)
+                                .border_1()
+                                .border_color(theme.border_muted)
+                                .child(
+                                    div()
+                                        .text_xs()
+                                        .font_weight(FontWeight::SEMIBOLD)
+                                        .text_color(theme.text_muted)
+                                        .child("Question Details"),
+                                )
+                                .child(
+                                    div()
+                                        .text_xs()
+                                        .line_height(relative(1.65))
+                                        .text_color(theme.text_secondary)
+                                        .child(detail),
+                                ),
+                        )
+                    })
                     .child(
                         div()
                             .flex()
-                            .justify_center()
+                            .flex_none()
                             .w_full()
-                            .child(
-                                div()
-                                    .flex()
-                                    .flex_col()
-                                    .w_full()
-                                    .max_w(px(READER_CONTENT_MAX_WIDTH))
-                                    .gap_5()
-                                    .when_some(question_detail, |body, detail| {
-                                        body.child(
-                                            div()
-                                                .flex()
-                                                .flex_col()
-                                                .gap_1()
-                                                .px_4()
-                                                .py_3()
-                                                .rounded_sm()
-                                                .bg(theme.subtle_bg)
-                                                .border_1()
-                                                .border_color(theme.border_muted)
-                                                .child(
-                                                    div()
-                                                        .text_xs()
-                                                        .font_weight(FontWeight::SEMIBOLD)
-                                                        .text_color(theme.text_muted)
-                                                        .child("Question Details"),
-                                                )
-                                                .child(
-                                                    div()
-                                                        .text_xs()
-                                                        .line_height(relative(1.65))
-                                                        .text_color(theme.text_secondary)
-                                                        .child(detail),
-                                                ),
-                                        )
-                                    })
+                            .max_w(px(READER_CONTENT_MAX_WIDTH))
+                            .items_center()
+                            .justify_between()
+                            .pb_4()
+                            .border_b_1()
+                            .border_color(theme.border_muted)
                             .child(
                                 div()
                                     .flex()
                                     .items_center()
-                                    .justify_between()
-                                    .pb_4()
-                                    .border_b_1()
-                                    .border_color(theme.border_muted)
+                                    .gap_3()
                                     .child(
                                         div()
                                             .flex()
                                             .items_center()
-                                            .gap_3()
-                                            .child(
-                                                div()
-                                                    .flex()
-                                                    .items_center()
-                                                    .justify_center()
-                                                    .w(px(32.0))
-                                                    .h(px(32.0))
-                                                    .rounded_full()
-                                                    .bg(theme.accent_subtle)
-                                                    .border_1()
-                                                    .border_color(theme.accent_border)
-                                                    .text_xs()
-                                                    .font_weight(FontWeight::SEMIBOLD)
-                                                    .text_color(theme.accent_text)
-                                                    .child(author_initials),
-                                            )
-                                            .child(
-                                                div()
-                                                    .flex()
-                                                    .flex_col()
-                                                    .child(
-                                                        div()
-                                                            .text_sm()
-                                                            .font_weight(FontWeight::SEMIBOLD)
-                                                            .text_color(theme.text_primary)
-                                                            .child(author),
-                                                    )
-                                                    .child(
-                                                        div()
-                                                            .text_xs()
-                                                            .text_color(theme.text_muted)
-                                                            .child(author_bio),
-                                                    ),
-                                            ),
+                                            .justify_center()
+                                            .w(px(32.0))
+                                            .h(px(32.0))
+                                            .rounded_full()
+                                            .bg(theme.accent_subtle)
+                                            .border_1()
+                                            .border_color(theme.accent_border)
+                                            .text_xs()
+                                            .font_weight(FontWeight::SEMIBOLD)
+                                            .text_color(theme.accent_text)
+                                            .child(author_initials),
                                     )
                                     .child(
                                         div()
-                                            .text_xs()
-                                            .text_color(theme.text_muted)
-                                            .child(published_at),
+                                            .flex()
+                                            .flex_col()
+                                            .child(
+                                                div()
+                                                    .text_sm()
+                                                    .font_weight(FontWeight::SEMIBOLD)
+                                                    .text_color(theme.text_primary)
+                                                    .child(author),
+                                            )
+                                            .child(
+                                                div()
+                                                    .text_xs()
+                                                    .text_color(theme.text_muted)
+                                                    .child(author_bio),
+                                            ),
                                     ),
                             )
                             .child(
                                 div()
-                                    .flex()
-                                    .flex_col()
-                                    .gap_4()
-                                    .children(blocks.into_iter().enumerate().map(
-                                        |(block_idx, block)| match block {
-                                            ContentBlock::Paragraph(paragraph) => div()
-                                                .text_sm()
-                                                .line_height(relative(1.78))
-                                                .text_color(theme.text_primary)
-                                                .child(paragraph)
-                                                .into_any_element(),
-                                            ContentBlock::Image(media) => self
-                                                .render_inline_image_block(
-                                                    media, block_idx, theme, cx,
-                                                )
-                                                .into_any_element(),
-                                            ContentBlock::Video(video) => self
-                                                .render_inline_video_block(
-                                                    video, block_idx, theme, cx,
-                                                )
-                                                .into_any_element(),
-                                        },
-                                    )),
-                            )
-                            .when(is_hydrating_full_answer, |body| {
-                                body.child(
+                                    .text_xs()
+                                    .text_color(theme.text_muted)
+                                    .child(published_at),
+                            ),
+                    )
+                    .children(blocks.into_iter().enumerate().map(
+                        |(block_idx, block)| match block {
+                            ContentBlock::Paragraph(paragraph) => div()
+                                .flex_none()
+                                .w_full()
+                                .max_w(px(READER_CONTENT_MAX_WIDTH))
+                                .text_sm()
+                                .line_height(relative(1.78))
+                                .text_color(theme.text_primary)
+                                .child(paragraph)
+                                .into_any_element(),
+                            ContentBlock::Image(media) => div()
+                                .flex_none()
+                                .w_full()
+                                .max_w(px(READER_CONTENT_MAX_WIDTH))
+                                .child(self.render_inline_image_block(media, block_idx, theme, cx))
+                                .into_any_element(),
+                            ContentBlock::Video(video) => div()
+                                .flex_none()
+                                .w_full()
+                                .max_w(px(READER_CONTENT_MAX_WIDTH))
+                                .child(self.render_inline_video_block(video, block_idx, theme, cx))
+                                .into_any_element(),
+                        },
+                    ))
+                    .when(is_hydrating_full_answer, |body| {
+                        body.child(
+                            div()
+                                .flex()
+                                .flex_none()
+                                .w_full()
+                                .max_w(px(READER_CONTENT_MAX_WIDTH))
+                                .items_center()
+                                .gap_2()
+                                .px_3()
+                                .py_2()
+                                .rounded_sm()
+                                .bg(theme.subtle_bg)
+                                .border_1()
+                                .border_color(theme.border_muted)
+                                .child(
+                                    svg()
+                                        .path(SPINNER_ICON)
+                                        .size(px(13.0))
+                                        .text_color(theme.accent_text)
+                                        .with_animation(
+                                            "hydrate-full-answer-spinner",
+                                            Animation::new(Duration::from_millis(850)).repeat(),
+                                            |el, delta| {
+                                                el.with_transformation(Transformation::rotate(
+                                                    percentage(delta),
+                                                ))
+                                            },
+                                        ),
+                                )
+                                .child(
+                                    div()
+                                        .text_xs()
+                                        .text_color(theme.text_muted)
+                                        .child("Loading full answer content..."),
+                                ),
+                        )
+                    })
+                    .when_some(callout, |body, note| {
+                        body.child(
+                            div()
+                                .flex()
+                                .flex_none()
+                                .w_full()
+                                .max_w(px(READER_CONTENT_MAX_WIDTH))
+                                .bg(theme.subtle_bg)
+                                .border_1()
+                                .border_color(theme.border_muted)
+                                .rounded_sm()
+                                .overflow_hidden()
+                                .child(div().w(px(3.0)).flex_none().bg(theme.accent))
+                                .child(
+                                    div()
+                                        .px_4()
+                                        .py_3()
+                                        .text_sm()
+                                        .line_height(relative(1.65))
+                                        .text_color(theme.text_secondary)
+                                        .child(note),
+                                ),
+                        )
+                    })
+                    .when(can_open_question, |body| {
+                        body.child(
+                            div()
+                                .id("reader-bottom-other-answers-card")
+                                .flex()
+                                .flex_none()
+                                .w_full()
+                                .max_w(px(READER_CONTENT_MAX_WIDTH))
+                                .items_center()
+                                .justify_between()
+                                .gap_3()
+                                .px_4()
+                                .py_3()
+                                .rounded_sm()
+                                .bg(theme.subtle_bg)
+                                .border_1()
+                                .border_color(theme.border)
+                                .cursor_pointer()
+                                .hover(move |style| style.bg(theme.hover_bg))
+                                .on_click(cx.listener(move |this, _, window, cx| {
+                                    this.open_question_view(story_id, window, cx);
+                                }))
+                                .child(
                                     div()
                                         .flex()
-                                        .items_center()
-                                        .gap_2()
-                                        .px_3()
-                                        .py_2()
-                                        .rounded_sm()
-                                        .bg(theme.subtle_bg)
-                                        .border_1()
-                                        .border_color(theme.border_muted)
+                                        .flex_col()
+                                        .gap(px(2.0))
                                         .child(
-                                            svg()
-                                                .path(SPINNER_ICON)
-                                                .size(px(13.0))
-                                                .text_color(theme.accent_text)
-                                                .with_animation(
-                                                    "hydrate-full-answer-spinner",
-                                                    Animation::new(Duration::from_millis(850))
-                                                        .repeat(),
-                                                    |el, delta| {
-                                                        el.with_transformation(
-                                                            Transformation::rotate(percentage(
-                                                                delta,
-                                                            )),
-                                                        )
-                                                    },
-                                                ),
+                                            div()
+                                                .text_xs()
+                                                .font_weight(FontWeight::SEMIBOLD)
+                                                .text_color(theme.text_primary)
+                                                .child("Explore this question"),
                                         )
                                         .child(
                                             div()
                                                 .text_xs()
                                                 .text_color(theme.text_muted)
-                                                .child("Loading full answer content..."),
+                                                .child("Read other answers under the same Zhihu question."),
                                         ),
                                 )
-                            })
-                            .when_some(callout, |body, note| {
-                                body.child(
-                                    div()
-                                        .flex()
-                                        .bg(theme.subtle_bg)
-                                        .border_1()
-                                        .border_color(theme.border_muted)
-                                        .rounded_sm()
-                                        .overflow_hidden()
-                                        .child(div().w(px(3.0)).flex_none().bg(theme.accent))
-                                        .child(
-                                            div()
-                                                .px_4()
-                                                .py_3()
-                                                .text_sm()
-                                                .line_height(relative(1.65))
-                                                .text_color(theme.text_secondary)
-                                                .child(note),
-                                        ),
-                                )
-                            })
-                            .when(can_open_question, |body| {
-                                body.child(
-                                    div()
-                                        .id("reader-bottom-other-answers-card")
-                                        .flex()
-                                        .items_center()
-                                        .justify_between()
-                                        .gap_3()
-                                        .px_4()
-                                        .py_3()
-                                        .rounded_sm()
-                                        .bg(theme.subtle_bg)
-                                        .border_1()
-                                        .border_color(theme.border)
-                                        .cursor_pointer()
-                                        .hover(move |style| style.bg(theme.hover_bg))
-                                        .on_click(cx.listener(move |this, _, window, cx| {
-                                            this.open_question_view(story_id, window, cx);
-                                        }))
-                                        .child(
-                                            div()
-                                                .flex()
-                                                .flex_col()
-                                                .gap(px(2.0))
-                                                .child(
-                                                    div()
-                                                        .text_xs()
-                                                        .font_weight(FontWeight::SEMIBOLD)
-                                                        .text_color(theme.text_primary)
-                                                        .child("Explore this question"),
-                                                )
-                                                .child(
-                                                    div()
-                                                        .text_xs()
-                                                        .text_color(theme.text_muted)
-                                                        .child("Read other answers under the same Zhihu question."),
-                                                ),
-                                        )
-                                        .child(
-                                            div()
-                                                .flex()
-                                                .items_center()
-                                                .gap_1()
-                                                .flex_none()
-                                                .px_3()
-                                                .py_1()
-                                                .rounded_sm()
-                                                .bg(theme.accent_subtle)
-                                                .border_1()
-                                                .border_color(theme.accent_border)
-                                                .text_xs()
-                                                .font_weight(FontWeight::SEMIBOLD)
-                                                .text_color(theme.accent_text)
-                                                .child(other_answers_label)
-                                                .child(
-                                                    svg()
-                                                        .path(ARROW_RIGHT_ICON)
-                                                        .size(px(12.0))
-                                                        .text_color(theme.accent_text),
-                                                ),
-                                        ),
-                                )
-                            })
-                            .when_some(question_nav_bar, |body, (_, _, has_prev, has_next)| {
-                                body.child(
+                                .child(
                                     div()
                                         .flex()
                                         .items_center()
-                                        .justify_between()
-                                        .gap_3()
-                                        .pt_2()
+                                        .gap_1()
+                                        .flex_none()
+                                        .px_3()
+                                        .py_1()
+                                        .rounded_sm()
+                                        .bg(theme.accent_subtle)
+                                        .border_1()
+                                        .border_color(theme.accent_border)
+                                        .text_xs()
+                                        .font_weight(FontWeight::SEMIBOLD)
+                                        .text_color(theme.accent_text)
+                                        .child(other_answers_label)
                                         .child(
-                                            div()
-                                                .id("reader-bottom-prev-answer-btn")
-                                                .flex()
-                                                .items_center()
-                                                .gap_1()
-                                                .px_3()
-                                                .py_1()
-                                                .rounded_sm()
-                                                .border_1()
-                                                .border_color(theme.button_border)
-                                                .bg(theme.button_bg)
-                                                .text_xs()
-                                                .font_weight(FontWeight::MEDIUM)
+                                            svg()
+                                                .path(ARROW_RIGHT_ICON)
+                                                .size(px(12.0))
+                                                .text_color(theme.accent_text),
+                                        ),
+                                ),
+                        )
+                    })
+                    .when_some(question_nav_bar, |body, (_, _, has_prev, has_next)| {
+                        body.child(
+                            div()
+                                .flex()
+                                .flex_none()
+                                .w_full()
+                                .max_w(px(READER_CONTENT_MAX_WIDTH))
+                                .items_center()
+                                .justify_between()
+                                .gap_3()
+                                .pt_2()
+                                .child(
+                                    div()
+                                        .id("reader-bottom-prev-answer-btn")
+                                        .flex()
+                                        .items_center()
+                                        .gap_1()
+                                        .px_3()
+                                        .py_1()
+                                        .rounded_sm()
+                                        .border_1()
+                                        .border_color(theme.button_border)
+                                        .bg(theme.button_bg)
+                                        .text_xs()
+                                        .font_weight(FontWeight::MEDIUM)
+                                        .text_color(if has_prev {
+                                            theme.text_primary
+                                        } else {
+                                            theme.text_muted
+                                        })
+                                        .when(has_prev, |btn| {
+                                            btn.cursor_pointer()
+                                                .hover(move |style| style.bg(theme.button_hover_bg))
+                                                .on_click(cx.listener(|this, _, _, cx| {
+                                                    this.step_question_answer(-1, cx);
+                                                }))
+                                        })
+                                        .when(!has_prev, |btn| btn.opacity(0.5))
+                                        .child(
+                                            svg()
+                                                .path(ARROW_LEFT_ICON)
+                                                .size(px(12.0))
                                                 .text_color(if has_prev {
-                                                    theme.text_primary
+                                                    theme.text_secondary
                                                 } else {
                                                     theme.text_muted
-                                                })
-                                                .when(has_prev, |btn| {
-                                                    btn.cursor_pointer()
-                                                        .hover(move |style| {
-                                                            style.bg(theme.button_hover_bg)
-                                                        })
-                                                        .on_click(cx.listener(|this, _, _, cx| {
-                                                            this.step_question_answer(-1, cx);
-                                                        }))
-                                                })
-                                                .when(!has_prev, |btn| btn.opacity(0.5))
-                                                .child(
-                                                    svg()
-                                                        .path(ARROW_LEFT_ICON)
-                                                        .size(px(12.0))
-                                                        .text_color(if has_prev {
-                                                            theme.text_secondary
-                                                        } else {
-                                                            theme.text_muted
-                                                        }),
-                                                )
-                                                .child("Previous Answer"),
+                                                }),
                                         )
+                                        .child("Previous Answer"),
+                                )
+                                .child(
+                                    div()
+                                        .id("reader-bottom-next-answer-btn")
+                                        .flex()
+                                        .items_center()
+                                        .gap_1()
+                                        .px_3()
+                                        .py_1()
+                                        .rounded_sm()
+                                        .border_1()
+                                        .border_color(theme.button_border)
+                                        .bg(theme.button_bg)
+                                        .text_xs()
+                                        .font_weight(FontWeight::MEDIUM)
+                                        .text_color(if has_next {
+                                            theme.text_primary
+                                        } else {
+                                            theme.text_muted
+                                        })
+                                        .when(has_next, |btn| {
+                                            btn.cursor_pointer()
+                                                .hover(move |style| style.bg(theme.button_hover_bg))
+                                                .on_click(cx.listener(|this, _, _, cx| {
+                                                    this.step_question_answer(1, cx);
+                                                }))
+                                        })
+                                        .when(!has_next, |btn| btn.opacity(0.5))
+                                        .child("Next Answer")
                                         .child(
-                                            div()
-                                                .id("reader-bottom-next-answer-btn")
-                                                .flex()
-                                                .items_center()
-                                                .gap_1()
-                                                .px_3()
-                                                .py_1()
-                                                .rounded_sm()
-                                                .border_1()
-                                                .border_color(theme.button_border)
-                                                .bg(theme.button_bg)
-                                                .text_xs()
-                                                .font_weight(FontWeight::MEDIUM)
+                                            svg()
+                                                .path(ARROW_RIGHT_ICON)
+                                                .size(px(12.0))
                                                 .text_color(if has_next {
-                                                    theme.text_primary
+                                                    theme.text_secondary
                                                 } else {
                                                     theme.text_muted
-                                                })
-                                                .when(has_next, |btn| {
-                                                    btn.cursor_pointer()
-                                                        .hover(move |style| {
-                                                            style.bg(theme.button_hover_bg)
-                                                        })
-                                                        .on_click(cx.listener(|this, _, _, cx| {
-                                                            this.step_question_answer(1, cx);
-                                                        }))
-                                                })
-                                                .when(!has_next, |btn| btn.opacity(0.5))
-                                                .child("Next Answer")
-                                                .child(
-                                                    svg()
-                                                        .path(ARROW_RIGHT_ICON)
-                                                        .size(px(12.0))
-                                                        .text_color(if has_next {
-                                                            theme.text_secondary
-                                                        } else {
-                                                            theme.text_muted
-                                                        }),
-                                                ),
+                                                }),
                                         ),
-                                )
-                            })
-                            .child(self.render_comments_section(
-                                comment_target,
-                                story_comment_count,
-                                url_for_comments,
-                                theme,
-                                cx,
-                            )),
-                            ),
-                    ),
+                                ),
+                        )
+                    })
+                    .children(self.render_comments_elements(
+                        comment_target,
+                        story_comment_count,
+                        url_for_comments,
+                        theme,
+                        cx,
+                    ))
+                    .child(div().flex_none().w_full().h(px(24.0))),
             )
             .into_any_element()
     }
