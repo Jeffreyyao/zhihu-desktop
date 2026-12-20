@@ -5,6 +5,8 @@ use gpui::{AssetSource, Result, SharedString};
 pub const SIDEBAR_OPEN_ICON: &str = "icons/sidebar-open.svg";
 pub const SIDEBAR_CLOSED_ICON: &str = "icons/sidebar-closed.svg";
 pub const SUN_ICON: &str = "icons/sun.svg";
+pub const PAPER_ICON: &str = "icons/paper.svg";
+pub const DIMMED_ICON: &str = "icons/dimmed.svg";
 pub const MOON_ICON: &str = "icons/moon.svg";
 pub const CHEVRON_DOWN_ICON: &str = "icons/chevron-down.svg";
 pub const CHECK_ICON: &str = "icons/check.svg";
@@ -24,6 +26,17 @@ const SIDEBAR_CLOSED_SVG: &str = r#"<svg xmlns="http://www.w3.org/2000/svg" widt
 const SUN_SVG: &str = r#"<svg xmlns="http://www.w3.org/2000/svg" width="16" height="16" viewBox="0 0 16 16" fill="none">
   <circle cx="8" cy="8" r="2.75" stroke="black" stroke-width="1.3"/>
   <path d="M8 1.75V3.15M8 12.85V14.25M1.75 8H3.15M12.85 8H14.25M3.58 3.58L4.57 4.57M11.43 11.43L12.42 12.42M12.42 3.58L11.43 4.57M4.57 11.43L3.58 12.42" stroke="black" stroke-width="1.3" stroke-linecap="round"/>
+</svg>"#;
+
+const PAPER_SVG: &str = r#"<svg xmlns="http://www.w3.org/2000/svg" width="16" height="16" viewBox="0 0 16 16" fill="none">
+  <path d="M3.5 2.5H9.75L12.5 5.25V13.5H3.5V2.5Z" stroke="black" stroke-width="1.3" stroke-linejoin="round"/>
+  <path d="M9.5 2.5V5.5H12.5" stroke="black" stroke-width="1.3" stroke-linejoin="round"/>
+  <path d="M5.75 8H10.25M5.75 10.5H8.75" stroke="black" stroke-width="1.3" stroke-linecap="round"/>
+</svg>"#;
+
+const DIMMED_SVG: &str = r#"<svg xmlns="http://www.w3.org/2000/svg" width="16" height="16" viewBox="0 0 16 16" fill="none">
+  <circle cx="8" cy="8" r="5.5" stroke="black" stroke-width="1.3"/>
+  <path d="M8 2.5A5.5 5.5 0 0 1 8 13.5V2.5Z" fill="black"/>
 </svg>"#;
 
 const MOON_SVG: &str = r#"<svg xmlns="http://www.w3.org/2000/svg" width="16" height="16" viewBox="0 0 16 16" fill="none">
@@ -51,6 +64,8 @@ impl AssetSource for IconAssets {
             SIDEBAR_OPEN_ICON => Some(SIDEBAR_OPEN_SVG.as_bytes()),
             SIDEBAR_CLOSED_ICON => Some(SIDEBAR_CLOSED_SVG.as_bytes()),
             SUN_ICON => Some(SUN_SVG.as_bytes()),
+            PAPER_ICON => Some(PAPER_SVG.as_bytes()),
+            DIMMED_ICON => Some(DIMMED_SVG.as_bytes()),
             MOON_ICON => Some(MOON_SVG.as_bytes()),
             CHEVRON_DOWN_ICON => Some(CHEVRON_DOWN_SVG.as_bytes()),
             CHECK_ICON => Some(CHECK_SVG.as_bytes()),
@@ -66,6 +81,8 @@ impl AssetSource for IconAssets {
                 SIDEBAR_OPEN_ICON.into(),
                 SIDEBAR_CLOSED_ICON.into(),
                 SUN_ICON.into(),
+                PAPER_ICON.into(),
+                DIMMED_ICON.into(),
                 MOON_ICON.into(),
                 CHEVRON_DOWN_ICON.into(),
                 CHECK_ICON.into(),

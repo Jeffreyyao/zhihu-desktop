@@ -5,6 +5,8 @@ use std::path::{Path, PathBuf};
 use gpui::{App, Bounds, Pixels, Size, WindowBounds, point, px, size};
 use serde::{Deserialize, Serialize};
 
+use crate::theme::ThemeMode;
+
 pub const DEFAULT_WINDOW_WIDTH: f32 = 1040.0;
 pub const DEFAULT_WINDOW_HEIGHT: f32 = 700.0;
 pub const MIN_WINDOW_WIDTH: f32 = 760.0;
@@ -68,10 +70,16 @@ pub struct PersistedWindowState {
     pub sidebar_width: f32,
     #[serde(default = "default_sidebar_visible")]
     pub sidebar_visible: bool,
+    #[serde(default)]
+    pub theme_mode: ThemeMode,
 }
 
 impl PersistedWindowState {
-    pub fn from_window_bounds(window_bounds: WindowBounds, sidebar: SidebarConfig) -> Self {
+    pub fn from_window_bounds(
+        window_bounds: WindowBounds,
+        sidebar: SidebarConfig,
+        theme_mode: ThemeMode,
+    ) -> Self {
         let (mode, bounds) = match window_bounds {
             WindowBounds::Windowed(bounds) => (WindowMode::Windowed, bounds),
             WindowBounds::Maximized(bounds) => (WindowMode::Maximized, bounds),
@@ -86,6 +94,7 @@ impl PersistedWindowState {
             mode,
             sidebar_width: clamp_sidebar_width(sidebar.width),
             sidebar_visible: sidebar.visible,
+            theme_mode,
         }
     }
 
@@ -151,6 +160,7 @@ impl PersistedWindowState {
     pub fn approx_eq(&self, other: &Self) -> bool {
         self.mode == other.mode
             && self.sidebar_visible == other.sidebar_visible
+            && self.theme_mode == other.theme_mode
             && (self.sidebar_width - other.sidebar_width).abs() < 0.5
             && (self.x - other.x).abs() < 0.5
             && (self.y - other.y).abs() < 0.5
@@ -199,6 +209,12 @@ pub fn load_sidebar_config() -> SidebarConfig {
         .unwrap_or_default()
 }
 
+pub fn load_theme_mode() -> ThemeMode {
+    load_window_state()
+        .map(|state| state.theme_mode)
+        .unwrap_or_default()
+}
+
 pub fn save_window_state(state: PersistedWindowState) {
     if !state.is_valid() {
         return;
@@ -208,12 +224,17 @@ pub fn save_window_state(state: PersistedWindowState) {
     }
 }
 
-/// Persists updated window bounds while keeping the existing saved sidebar width/visibility intact.
+/// Persists updated window bounds while keeping the existing saved sidebar and theme settings intact.
 pub fn save_window_bounds_preserving_sidebar(window_bounds: WindowBounds) {
-    let sidebar = load_sidebar_config();
+    let existing = load_window_state();
+    let sidebar = existing
+        .map(|state| state.sidebar_config())
+        .unwrap_or_default();
+    let theme_mode = existing.map(|state| state.theme_mode).unwrap_or_default();
     save_window_state(PersistedWindowState::from_window_bounds(
         window_bounds,
         sidebar,
+        theme_mode,
     ));
 }
 
@@ -277,11 +298,42 @@ mod tests {
             mode: WindowMode::Windowed,
             sidebar_width: 392.0,
             sidebar_visible: false,
+            theme_mode: ThemeMode::Paper,
         };
 
         save_to_path(&path, original).expect("save should succeed");
         let loaded = load_from_path(&path).expect("load should succeed");
         assert_eq!(loaded, original);
+
+        let _ = fs::remove_dir_all(path.parent().unwrap());
+    }
+
+    #[test]
+    fn round_trips_all_theme_modes_and_detects_theme_change() {
+        let path = temp_state_path("themes");
+        let base = PersistedWindowState {
+            x: 100.0,
+            y: 100.0,
+            width: 1040.0,
+            height: 700.0,
+            mode: WindowMode::Windowed,
+            sidebar_width: DEFAULT_SIDEBAR_WIDTH,
+            sidebar_visible: true,
+            theme_mode: ThemeMode::Light,
+        };
+
+        for mode in ThemeMode::ALL {
+            let state = PersistedWindowState {
+                theme_mode: mode,
+                ..base
+            };
+            save_to_path(&path, state).expect("theme save should succeed");
+            let loaded = load_from_path(&path).expect("theme load should succeed");
+            assert_eq!(loaded.theme_mode, mode);
+            if mode != ThemeMode::Light {
+                assert!(!base.approx_eq(&loaded));
+            }
+        }
 
         let _ = fs::remove_dir_all(path.parent().unwrap());
     }
@@ -299,6 +351,7 @@ mod tests {
         let loaded = load_from_path(&path).expect("legacy json should load");
         assert_eq!(loaded.sidebar_width, DEFAULT_SIDEBAR_WIDTH);
         assert!(loaded.sidebar_visible);
+        assert_eq!(loaded.theme_mode, ThemeMode::Light);
 
         let _ = fs::remove_dir_all(path.parent().unwrap());
     }
@@ -321,6 +374,7 @@ mod tests {
             mode: WindowMode::Windowed,
             sidebar_width: DEFAULT_SIDEBAR_WIDTH,
             sidebar_visible: true,
+            theme_mode: ThemeMode::Dimmed,
         };
         let displays = [Bounds::new(
             point(px(0.0), px(0.0)),
@@ -343,6 +397,7 @@ mod tests {
             mode: WindowMode::Maximized,
             sidebar_width: 280.0,
             sidebar_visible: true,
+            theme_mode: ThemeMode::Dark,
         };
         let displays = [Bounds::new(
             point(px(0.0), px(0.0)),

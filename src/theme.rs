@@ -1,15 +1,24 @@
 use gpui::{Hsla, rgb};
+use serde::{Deserialize, Serialize};
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
 pub enum ThemeMode {
+    #[default]
     Light,
+    Paper,
+    Dimmed,
     Dark,
 }
 
 impl ThemeMode {
-    pub fn toggle(self) -> Self {
+    pub const ALL: [Self; 4] = [Self::Light, Self::Paper, Self::Dimmed, Self::Dark];
+
+    pub fn next(self) -> Self {
         match self {
-            Self::Light => Self::Dark,
+            Self::Light => Self::Paper,
+            Self::Paper => Self::Dimmed,
+            Self::Dimmed => Self::Dark,
             Self::Dark => Self::Light,
         }
     }
@@ -17,8 +26,15 @@ impl ThemeMode {
     pub fn label(self) -> &'static str {
         match self {
             Self::Light => "Light",
+            Self::Paper => "Paper",
+            Self::Dimmed => "Dark Dimmed",
             Self::Dark => "Dark",
         }
+    }
+
+    pub fn swatch_colors(self) -> (Hsla, Hsla) {
+        let theme = Theme::from_mode(self);
+        (theme.bg, theme.border)
     }
 }
 
@@ -67,6 +83,8 @@ impl Theme {
     pub fn from_mode(mode: ThemeMode) -> Self {
         match mode {
             ThemeMode::Light => Self::light(),
+            ThemeMode::Paper => Self::paper(),
+            ThemeMode::Dimmed => Self::dimmed(),
             ThemeMode::Dark => Self::dark(),
         }
     }
@@ -105,6 +123,80 @@ impl Theme {
             button_bg: rgb(0xf6f8fa).into(),
             button_hover_bg: rgb(0xebeff3).into(),
             button_border: rgb(0xd0d7de).into(),
+        }
+    }
+
+    pub fn paper() -> Self {
+        Self {
+            // Warm espresso-charcoal header bar paired with matte book paper
+            toolbar_bg: rgb(0x2d2824).into(),
+            toolbar_border: rgb(0x201c19).into(),
+            toolbar_divider: rgb(0x453e38).into(),
+            toolbar_hover: rgb(0x3a342e).into(),
+            toolbar_text: rgb(0xf7f2e8).into(),
+            toolbar_muted: rgb(0xa69b8e).into(),
+
+            bg: rgb(0xf8f4ec).into(),
+            sidebar_bg: rgb(0xf1ebe0).into(),
+            subtle_bg: rgb(0xede6d8).into(),
+            hover_bg: rgb(0xe6dece).into(),
+            selected_bg: rgb(0xe4ebf2).into(),
+
+            border: rgb(0xd8cebd).into(),
+            border_muted: rgb(0xe6dfd1).into(),
+
+            text_primary: rgb(0x2b251e).into(),
+            text_secondary: rgb(0x52493f).into(),
+            text_muted: rgb(0x7b7165).into(),
+
+            accent: rgb(0x1d5fa7).into(),
+            accent_subtle: rgb(0xe4eef7).into(),
+            accent_border: rgb(0x7aa7d6).into(),
+            accent_text: rgb(0x1a5699).into(),
+            hot_badge_bg: rgb(0xf6e6d5).into(),
+            hot_badge_text: rgb(0xa84300).into(),
+            success: rgb(0x2b6e3f).into(),
+
+            button_bg: rgb(0xf2ece0).into(),
+            button_hover_bg: rgb(0xe8e0d0).into(),
+            button_border: rgb(0xd3c8b6).into(),
+        }
+    }
+
+    pub fn dimmed() -> Self {
+        Self {
+            // GitHub Primer Dark Dimmed (softer, lighter dark slate)
+            toolbar_bg: rgb(0x1c2128).into(),
+            toolbar_border: rgb(0x373e47).into(),
+            toolbar_divider: rgb(0x373e47).into(),
+            toolbar_hover: rgb(0x2d333b).into(),
+            toolbar_text: rgb(0xcdd9e5).into(),
+            toolbar_muted: rgb(0x768390).into(),
+
+            bg: rgb(0x22272e).into(),
+            sidebar_bg: rgb(0x1c2128).into(),
+            subtle_bg: rgb(0x282e36).into(),
+            hover_bg: rgb(0x2d333b).into(),
+            selected_bg: rgb(0x253549).into(),
+
+            border: rgb(0x444c56).into(),
+            border_muted: rgb(0x373e47).into(),
+
+            text_primary: rgb(0xcdd9e5).into(),
+            text_secondary: rgb(0xadbac7).into(),
+            text_muted: rgb(0x768390).into(),
+
+            accent: rgb(0x316dca).into(),
+            accent_subtle: rgb(0x1f314a).into(),
+            accent_border: rgb(0x539bf5).into(),
+            accent_text: rgb(0x539bf5).into(),
+            hot_badge_bg: rgb(0x3d2817).into(),
+            hot_badge_text: rgb(0xf69d50).into(),
+            success: rgb(0x57ab5a).into(),
+
+            button_bg: rgb(0x373e47).into(),
+            button_hover_bg: rgb(0x444c56).into(),
+            button_border: rgb(0x444c56).into(),
         }
     }
 

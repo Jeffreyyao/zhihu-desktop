@@ -77,7 +77,7 @@ fn configure_menus_and_keybindings(cx: &mut App) {
             name: "Zhihu Desktop".into(),
             items: vec![
                 MenuItem::action("Sign in with QR Code...", OpenLogin),
-                MenuItem::action("Toggle Light/Dark Theme", ToggleTheme),
+                MenuItem::action("Cycle Theme", ToggleTheme),
                 MenuItem::separator(),
                 MenuItem::action("Quit Zhihu Desktop", QuitApp),
             ],

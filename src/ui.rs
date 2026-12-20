@@ -17,8 +17,8 @@ use crate::auth::{
 use crate::data::{FeedTab, TopicFilter, ZhihuStory};
 use crate::feed::{FeedPagination, fetch_more_for_tab, fetch_user_feeds};
 use crate::icons::{
-    CHECK_ICON, CHEVRON_DOWN_ICON, MOON_ICON, SIDEBAR_CLOSED_ICON, SIDEBAR_OPEN_ICON, SPINNER_ICON,
-    SUN_ICON,
+    CHECK_ICON, CHEVRON_DOWN_ICON, DIMMED_ICON, MOON_ICON, PAPER_ICON, SIDEBAR_CLOSED_ICON,
+    SIDEBAR_OPEN_ICON, SPINNER_ICON, SUN_ICON,
 };
 use crate::login_webview::{
     create_result_file_path, read_and_remove_captured_cookies, spawn_login_webview_process,
@@ -26,7 +26,7 @@ use crate::login_webview::{
 use crate::theme::{Theme, ThemeMode};
 use crate::window_state::{
     DEFAULT_SIDEBAR_WIDTH, MIN_SIDEBAR_WIDTH, PersistedWindowState, SidebarConfig,
-    clamp_sidebar_width, load_sidebar_config, save_window_state,
+    clamp_sidebar_width, load_sidebar_config, load_theme_mode, save_window_state,
 };
 
 pub const TOOLBAR_HEIGHT: f32 = 50.0;
@@ -63,6 +63,7 @@ enum ToolbarDropdown {
     Feed,
     Topic,
     Scope,
+    Theme,
 }
 
 #[derive(Clone)]
@@ -159,8 +160,10 @@ impl ZhihuDesktopView {
         focus_handle.focus(window);
 
         let sidebar = load_sidebar_config();
+        let theme_mode = load_theme_mode();
         let initial_bounds = window.window_bounds();
-        let initial_state = PersistedWindowState::from_window_bounds(initial_bounds, sidebar);
+        let initial_state =
+            PersistedWindowState::from_window_bounds(initial_bounds, sidebar, theme_mode);
         let bounds = initial_bounds.get_bounds();
         let window_size = (
             f32::from(bounds.size.width).round().max(0.0) as u32,
@@ -184,7 +187,7 @@ impl ZhihuDesktopView {
 
         let mut view = Self {
             focus_handle,
-            theme_mode: ThemeMode::Light,
+            theme_mode,
             active_tab: FeedTab::Recommend,
             topic_filter: TopicFilter::All,
             only_saved: false,
@@ -236,7 +239,11 @@ impl ZhihuDesktopView {
     }
 
     fn persist_layout_state(&mut self, window: &Window) {
-        let state = PersistedWindowState::from_window_bounds(window.window_bounds(), self.sidebar);
+        let state = PersistedWindowState::from_window_bounds(
+            window.window_bounds(),
+            self.sidebar,
+            self.theme_mode,
+        );
         if !self.last_saved_state.approx_eq(&state) {
             self.last_saved_state = state;
             save_window_state(state);
@@ -918,8 +925,18 @@ impl ZhihuDesktopView {
         cx.notify();
     }
 
-    fn toggle_theme(&mut self, cx: &mut Context<Self>) {
-        self.theme_mode = self.theme_mode.toggle();
+    fn set_theme(&mut self, mode: ThemeMode, window: &Window, cx: &mut Context<Self>) {
+        if self.theme_mode != mode {
+            self.theme_mode = mode;
+            self.persist_layout_state(window);
+            self.status_message = format!("Theme: {}", self.theme_mode.label()).into();
+        }
+        self.close_dropdown(cx);
+    }
+
+    fn toggle_theme(&mut self, window: &Window, cx: &mut Context<Self>) {
+        self.theme_mode = self.theme_mode.next();
+        self.persist_layout_state(window);
         self.status_message = format!("Theme: {}", self.theme_mode.label()).into();
         cx.notify();
     }
@@ -1007,8 +1024,10 @@ impl ZhihuDesktopView {
             SIDEBAR_CLOSED_ICON
         };
         let theme_icon = match self.theme_mode {
-            ThemeMode::Light => MOON_ICON,
-            ThemeMode::Dark => SUN_ICON,
+            ThemeMode::Light => SUN_ICON,
+            ThemeMode::Paper => PAPER_ICON,
+            ThemeMode::Dimmed => DIMMED_ICON,
+            ThemeMode::Dark => MOON_ICON,
         };
         let signed_in_user = self
             .session
@@ -1270,11 +1289,20 @@ impl ZhihuDesktopView {
                             .rounded_sm()
                             .border_1()
                             .border_color(theme.toolbar_divider)
+                            .bg(if active_dropdown == Some(ToolbarDropdown::Theme) {
+                                theme.toolbar_hover
+                            } else {
+                                theme.toolbar_bg
+                            })
                             .cursor_pointer()
                             .hover(move |style| style.bg(theme.toolbar_hover))
-                            .on_click(cx.listener(|this, _, _, cx| {
-                                this.toggle_theme(cx);
-                            }))
+                            .on_mouse_down(
+                                MouseButton::Left,
+                                cx.listener(|this, _, _, cx| {
+                                    cx.stop_propagation();
+                                    this.toggle_dropdown(ToolbarDropdown::Theme, cx);
+                                }),
+                            )
                             .child(
                                 svg()
                                     .path(theme_icon)
@@ -1354,19 +1382,24 @@ impl ZhihuDesktopView {
         };
 
         let left_inset = Self::toolbar_left_inset(window);
-        let (menu_left, menu_width) = match dropdown {
-            ToolbarDropdown::Feed => (left_inset + SIDEBAR_TOGGLE_SEGMENT_WIDTH, 212.0),
+        let (menu_left, menu_right, menu_width) = match dropdown {
+            ToolbarDropdown::Feed => (Some(left_inset + SIDEBAR_TOGGLE_SEGMENT_WIDTH), None, 212.0),
             ToolbarDropdown::Topic => (
-                left_inset + SIDEBAR_TOGGLE_SEGMENT_WIDTH + FEED_SEGMENT_WIDTH,
+                Some(left_inset + SIDEBAR_TOGGLE_SEGMENT_WIDTH + FEED_SEGMENT_WIDTH),
+                None,
                 190.0,
             ),
             ToolbarDropdown::Scope => (
-                left_inset
-                    + SIDEBAR_TOGGLE_SEGMENT_WIDTH
-                    + FEED_SEGMENT_WIDTH
-                    + TOPIC_SEGMENT_WIDTH,
+                Some(
+                    left_inset
+                        + SIDEBAR_TOGGLE_SEGMENT_WIDTH
+                        + FEED_SEGMENT_WIDTH
+                        + TOPIC_SEGMENT_WIDTH,
+                ),
+                None,
                 186.0,
             ),
+            ToolbarDropdown::Theme => (None, Some(12.0), 184.0),
         };
 
         let menu_content = match dropdown {
@@ -1597,6 +1630,79 @@ impl ZhihuDesktopView {
                     }))
                     .into_any_element()
             }
+            ToolbarDropdown::Theme => div()
+                .flex()
+                .flex_col()
+                .py_1()
+                .children(ThemeMode::ALL.into_iter().map(|mode| {
+                    let selected = self.theme_mode == mode;
+                    let (swatch_bg, swatch_border) = mode.swatch_colors();
+                    div()
+                        .id(("dropdown-theme-item", mode as usize))
+                        .flex()
+                        .items_center()
+                        .justify_between()
+                        .px_3()
+                        .py_2()
+                        .cursor_pointer()
+                        .bg(if selected {
+                            theme.selected_bg
+                        } else {
+                            theme.bg
+                        })
+                        .hover(move |style| {
+                            if selected {
+                                style
+                            } else {
+                                style.bg(theme.hover_bg)
+                            }
+                        })
+                        .on_click(cx.listener(move |this, _, window, cx| {
+                            this.set_theme(mode, window, cx);
+                        }))
+                        .child(
+                            div()
+                                .flex()
+                                .items_center()
+                                .gap_2()
+                                .child(
+                                    div()
+                                        .w(px(14.0))
+                                        .flex()
+                                        .items_center()
+                                        .justify_center()
+                                        .when(selected, |slot| {
+                                            slot.child(
+                                                svg()
+                                                    .path(CHECK_ICON)
+                                                    .size(px(12.0))
+                                                    .text_color(theme.accent_text),
+                                            )
+                                        }),
+                                )
+                                .child(
+                                    div()
+                                        .text_xs()
+                                        .font_weight(if selected {
+                                            FontWeight::SEMIBOLD
+                                        } else {
+                                            FontWeight::MEDIUM
+                                        })
+                                        .text_color(theme.text_primary)
+                                        .child(mode.label()),
+                                ),
+                        )
+                        .child(
+                            div()
+                                .w(px(14.0))
+                                .h(px(14.0))
+                                .rounded_full()
+                                .bg(swatch_bg)
+                                .border_1()
+                                .border_color(swatch_border),
+                        )
+                }))
+                .into_any_element(),
         };
 
         let anim_id = self.dropdown_anim_id;
@@ -1604,7 +1710,8 @@ impl ZhihuDesktopView {
             .id("toolbar-dropdown-menu")
             .absolute()
             .top(px(2.0))
-            .left(px(menu_left))
+            .when_some(menu_left, |panel, left| panel.left(px(left)))
+            .when_some(menu_right, |panel, right| panel.right(px(right)))
             .w(px(menu_width))
             .rounded_md()
             .bg(theme.bg)
@@ -3109,8 +3216,8 @@ impl Render for ZhihuDesktopView {
                 this.persist_layout_state(window);
                 cx.quit();
             }))
-            .on_action(cx.listener(|this, _: &ToggleTheme, _, cx| {
-                this.toggle_theme(cx);
+            .on_action(cx.listener(|this, _: &ToggleTheme, window, cx| {
+                this.toggle_theme(window, cx);
             }))
             .on_action(cx.listener(|this, _: &ToggleSidebar, window, cx| {
                 this.toggle_sidebar(window, cx);
