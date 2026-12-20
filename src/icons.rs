@@ -1,0 +1,78 @@
+use std::borrow::Cow;
+
+use gpui::{AssetSource, Result, SharedString};
+
+pub const SIDEBAR_OPEN_ICON: &str = "icons/sidebar-open.svg";
+pub const SIDEBAR_CLOSED_ICON: &str = "icons/sidebar-closed.svg";
+pub const SUN_ICON: &str = "icons/sun.svg";
+pub const MOON_ICON: &str = "icons/moon.svg";
+pub const CHEVRON_DOWN_ICON: &str = "icons/chevron-down.svg";
+pub const CHECK_ICON: &str = "icons/check.svg";
+pub const SPINNER_ICON: &str = "icons/spinner.svg";
+
+const SIDEBAR_OPEN_SVG: &str = r#"<svg xmlns="http://www.w3.org/2000/svg" width="16" height="16" viewBox="0 0 16 16" fill="none">
+  <rect x="1.5" y="2.5" width="13" height="11" rx="2" stroke="black" stroke-width="1.3"/>
+  <path d="M5.75 2.5V13.5" stroke="black" stroke-width="1.3"/>
+  <rect x="2.6" y="3.6" width="2.4" height="8.8" rx="0.8" fill="black"/>
+</svg>"#;
+
+const SIDEBAR_CLOSED_SVG: &str = r#"<svg xmlns="http://www.w3.org/2000/svg" width="16" height="16" viewBox="0 0 16 16" fill="none">
+  <rect x="1.5" y="2.5" width="13" height="11" rx="2" stroke="black" stroke-width="1.3"/>
+  <path d="M5.75 2.5V13.5" stroke="black" stroke-width="1.3"/>
+</svg>"#;
+
+const SUN_SVG: &str = r#"<svg xmlns="http://www.w3.org/2000/svg" width="16" height="16" viewBox="0 0 16 16" fill="none">
+  <circle cx="8" cy="8" r="2.75" stroke="black" stroke-width="1.3"/>
+  <path d="M8 1.75V3.15M8 12.85V14.25M1.75 8H3.15M12.85 8H14.25M3.58 3.58L4.57 4.57M11.43 11.43L12.42 12.42M12.42 3.58L11.43 4.57M4.57 11.43L3.58 12.42" stroke="black" stroke-width="1.3" stroke-linecap="round"/>
+</svg>"#;
+
+const MOON_SVG: &str = r#"<svg xmlns="http://www.w3.org/2000/svg" width="16" height="16" viewBox="0 0 16 16" fill="none">
+  <path d="M13.25 9.65A5.45 5.45 0 0 1 6.35 2.75a5.5 5.5 0 1 0 6.9 6.9Z" stroke="black" stroke-width="1.3" stroke-linejoin="round"/>
+</svg>"#;
+
+const CHEVRON_DOWN_SVG: &str = r#"<svg xmlns="http://www.w3.org/2000/svg" width="16" height="16" viewBox="0 0 16 16" fill="none">
+  <path d="M4.25 6.25L8 10L11.75 6.25" stroke="black" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"/>
+</svg>"#;
+
+const CHECK_SVG: &str = r#"<svg xmlns="http://www.w3.org/2000/svg" width="16" height="16" viewBox="0 0 16 16" fill="none">
+  <path d="M3.5 8.25L6.5 11.25L12.75 4.75" stroke="black" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"/>
+</svg>"#;
+
+const SPINNER_SVG: &str = r#"<svg xmlns="http://www.w3.org/2000/svg" width="16" height="16" viewBox="0 0 16 16" fill="none">
+  <circle cx="8" cy="8" r="5.5" stroke="black" stroke-opacity="0.22" stroke-width="1.6"/>
+  <path d="M13.5 8a5.5 5.5 0 0 0-5.5-5.5" stroke="black" stroke-width="1.6" stroke-linecap="round"/>
+</svg>"#;
+
+pub struct IconAssets;
+
+impl AssetSource for IconAssets {
+    fn load(&self, path: &str) -> Result<Option<Cow<'static, [u8]>>> {
+        let bytes = match path {
+            SIDEBAR_OPEN_ICON => Some(SIDEBAR_OPEN_SVG.as_bytes()),
+            SIDEBAR_CLOSED_ICON => Some(SIDEBAR_CLOSED_SVG.as_bytes()),
+            SUN_ICON => Some(SUN_SVG.as_bytes()),
+            MOON_ICON => Some(MOON_SVG.as_bytes()),
+            CHEVRON_DOWN_ICON => Some(CHEVRON_DOWN_SVG.as_bytes()),
+            CHECK_ICON => Some(CHECK_SVG.as_bytes()),
+            SPINNER_ICON => Some(SPINNER_SVG.as_bytes()),
+            _ => None,
+        };
+        Ok(bytes.map(Cow::Borrowed))
+    }
+
+    fn list(&self, path: &str) -> Result<Vec<SharedString>> {
+        if path.is_empty() || path == "icons" || path == "icons/" {
+            Ok(vec![
+                SIDEBAR_OPEN_ICON.into(),
+                SIDEBAR_CLOSED_ICON.into(),
+                SUN_ICON.into(),
+                MOON_ICON.into(),
+                CHEVRON_DOWN_ICON.into(),
+                CHECK_ICON.into(),
+                SPINNER_ICON.into(),
+            ])
+        } else {
+            Ok(Vec::new())
+        }
+    }
+}
